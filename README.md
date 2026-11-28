@@ -77,6 +77,8 @@ It runs in the foreground. Ctrl-C or SIGTERM stops it cleanly and prints `wok-da
 wok status
 wok top --sort memory --limit 10
 wok suggestions
+wok explain <pid> [--start <secs>]
+wok dismiss <reference>
 wok inspect <reference>
 wok close <reference>
 wok update dismiss
@@ -86,11 +88,14 @@ wok --version
 - `status` prints the latest CPU, memory, process count and sample ages.
 - `top` prints cached processes ranked by memory (the default) or CPU. `--sort memory|cpu` picks the key and `--limit N` sets a positive row limit, 10 by default.
 - `suggestions` prints the daemon's cached advisory findings: a reference, confidence, process name and explanation, then the ages of the evaluation and the process data. Before there is enough history it prints `still collecting evidence: …`; with nothing to report it prints `(no current suggestions)`.
-- `inspect <reference>` prints the cached evidence for one finding, selected by its full reference `<pid>-<start_time_secs>-<kind>`.
-- `close <reference>` previews one finding and, only after you type `yes`, asks the daemon to request one SIGTERM. See [Closing a process](#closing-a-process).
+- `explain <pid> [--start <secs>]` prints why one observed PID did or did not become a finding. It reads the cached tick and gives evidence, not permission for a process action. Use `--start` when a PID has been reused.
+- `dismiss <reference>` hides one served finding for this daemon's lifetime. The dismissal is in memory and expires when that identity leaves a process sample.
+- `inspect <reference>` prints the cached evidence for one finding, selected by its full reference `<pid>-<start_time_secs>-<kind>`; the kind is `cpu`, `memory` or `detached`.
+- `close <reference>` previews one finding and, only after you type `yes`, asks the daemon to request one SIGTERM. It refuses `cpu` and `detached` references because those kinds are advisory only. See [Closing a process](#closing-a-process).
 - `update dismiss` silences the current update notice. It prints `dismissed update notice for 1.2.3`, or `no update to dismiss` when the daemon reports no newer release.
 - `--version` prints the build version, for example `wok 0.1.0`.
 
+A noninteractive shell wrapper no longer hides an otherwise warranted finding: an advisory describes observed evidence and invites inspection, never abandonment or a process action.
 `wok --help`, `wok -h` and `wok help` print the same block: the commands, the global options and the exit codes. Every command answers `-h`/`--help` with its own block, `wok help <COMMAND>` prints one command's block, and `-v` is not a version flag; use `-V` or `--version`.
 
 Exit status is `0` for success, `1` for a runtime failure such as a missing daemon, and `2` for a usage error.
@@ -130,7 +135,7 @@ The tab bar adds a marker after the status text, two spaces apart: `CPU 18%  RAM
 
 A caret after the marker means the daemon found a newer release: `CPU 18%  RAM 42%  !2 ^`. It is one space after the advisory marker, or two spaces after the values when there is no marker. It needs a status reply, so it never appears beside `wok offline`. See [Upgrade](#upgrade).
 
-The marker is passive. It never opens a popup or notification, sends a signal, dismisses a finding, or runs `wok close`. It shows a count and a state only, never a process name, path, argument, explanation, or finding reference. No command dismisses a finding, so the marker changes only when the served list changes. The marker is not clickable; use the keyboard mappings below.
+The marker is passive. It never opens a popup or notification, sends a signal, dismisses a finding, or runs `wok close`. It shows a count and a state only, never a process name, path, argument, explanation, or finding reference. `wok dismiss` hides one finding from the served list for this daemon's lifetime, and the marker follows that list. The marker is not clickable; use the keyboard mappings below.
 
 ### Keyboard shortcuts
 
@@ -153,7 +158,7 @@ Neither key touches a process. Neither mapping sends a signal or runs `wok close
 
 ### Closing a process
 
-`wok close <reference>` is the only command that can lead to a signal. It previews the finding first and needs an interactive terminal. Only the exact line `yes` continues; empty input, end of input, `y`, `YES` and padded input abort and send nothing. A refused preview prints `nothing was executed; no signal was sent`.
+`wok close <reference>` is the only command that can lead to a signal. It refuses `cpu` and `detached` references, which are advisory only. It previews the finding first and needs an interactive terminal. Only the exact line `yes` continues; empty input, end of input, `y`, `YES` and padded input abort and send nothing. A refused preview prints `nothing was executed; no signal was sent`.
 
 The daemon revalidates the process at delivery and requests at most one SIGTERM. It never sends SIGKILL, retries, escalates, or acts on several processes. `close` exits `0` only when the daemon accepted a SIGTERM request, `1` when it aborted, denied, failed, or could not reach the daemon, and `2` for a usage error.
 

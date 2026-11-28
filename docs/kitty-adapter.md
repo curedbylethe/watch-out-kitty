@@ -45,7 +45,7 @@ The suite cannot reach a real Kitty window. Run these checks in order, in a macO
 8. Start `wok-daemon`: the indicator shows `CPU --  RAM --`, then numbers. `cargo run -q -p syswatch-cli -- status` shows the same values.
 9. Leave one window idle for several minutes: the numbers keep changing. If they change only when you interact, record that as the repaint fallback. [Issue #80](https://github.com/curedbylethe/watch-out-kitty/issues/80) tracks this check; run it here once and do not file a duplicate.
 10. Stop the daemon while Kitty runs: the indicator shows `wok offline` without a restart. Start the daemon again: the numbers return.
-11. With a current finding, the marker shows `!N`. After the finding clears, the marker disappears. With the daemon down, no marker appears beside `wok offline`. A finding needs a process that holds at least 256 MiB, uses at most 1% CPU, and is not started from a terminal, so `yes > /dev/null` never produces one. Start a process from launchd that holds memory and sleeps, and wait about 2–3 minutes:
+11. With a current finding, the marker shows `!N`, counting a `detached` finding like any other kind. After the findings clear, the marker disappears. With the daemon down, no marker appears beside `wok offline`. The adapter needs no other change for the detached kind. A finding needs a process that holds at least 256 MiB, uses at most 1% CPU, and is not started from a terminal, so `yes > /dev/null` never produces one. Start a process from launchd that holds memory and sleeps, and wait about 2–3 minutes:
 
     ```sh
     cat > "${TMPDIR:-/tmp}/syswatch-hold.py" <<'EOF'

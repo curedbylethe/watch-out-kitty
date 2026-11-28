@@ -31,7 +31,10 @@ socket.
 
 An advisory finding describes a process identity, finding kind, confidence,
 observation time, explanation, and evidence aggregated from retained process
-history samples. Evidence covers sampled CPU and memory activity only.
+history samples. Evidence covers sampled CPU and memory activity; a detached
+finding also records its corroborator and run length. The kind is `cpu`, `memory`
+or `detached`. Only `memory` is action-eligible; the other kinds are read-only
+advice.
 
 Confidence describes evidence coverage for the finding's kind. Low means fewer
 than two retained observations support the finding, or no valid measurement
@@ -49,8 +52,18 @@ as not found and may have expired.
 The detector considers eligible processes holding at least 256 MiB, with CPU
 usage at or below 1.0% across at least six valid samples spanning at least
 120 seconds. The latest supporting observation must be no more than 30 seconds
-old. At the default 5-second interval, the 60-observation cap permits about
-295 seconds of retained evidence. The detector reports the observed span.
+old. At the default 5-second interval, the 64-observation cap permits about
+315 seconds of retained evidence. The detector reports the observed span.
+The detached-context detector requires a `Detached` attachment verdict on at
+least 12 consecutive scans no more than the 5-second process interval apart,
+spanning at least 300 seconds. One corroborator must accompany the run:
+sampled CPU above the 1% idle ceiling, sampled memory at or above the 256 MiB
+floor, or at least 3 validated ancestry links that reach the root without a
+controlling terminal. Confidence is `High` only for the ancestry-chain
+corroborator and `Medium` otherwise, subject to the missing-evidence cap in
+[Advisory eligibility](#advisory-eligibility).
+History retains CPU and memory, not per-scan attachment evidence, so the
+current scan's detached verdict stands for the whole run.
 Warm-up and invalid CPU samples do not count; genuine zero readings can still
 be cold, so this evidence does not prove idleness. A process whose start time
 is unknown (zero) is not assessed as a candidate, because `(pid, start_time_secs)`
@@ -68,13 +81,49 @@ observed evidence and never authorizes a process action.
 
 ### Advisory eligibility
 
-Eligibility assessment decides whether a later advisory rule may consider a
-process at all. It has exactly three states: `Protected`, `Eligible`, and
-`Unknown`. Unknown terminal association means evidence is missing, not that a
-process is detached. A zero start time is always `Unknown`, regardless of owner
-or ancestry evidence, because its identity cannot be verified.
-A process's own program label counts as terminal evidence, reported separately
-from ancestor evidence; missing ancestry is not evidence of detachment.
+Report eligibility and action eligibility are separate assessments. Report
+eligibility in `crates/syswatch-core/src/advisory.rs` decides whether a process
+may appear in a read-only finding. Action eligibility in
+`crates/syswatch-core/src/eligibility.rs` decides whether a later confirmation
+may be offered; it is unchanged and stays conservative.
+
+Report eligibility suppresses a report only on positive evidence: the monitor
+process or a validated monitor ancestor, a privileged owner (UID 0), a system
+owner, or a controlling terminal on the process or a validated ancestor. A
+terminal, shell or multiplexer label on the process or an ancestor is recorded
+separately as `own_terminal_program` or `ancestor_terminal_program` and does not
+suppress a report. Missing session metadata, an unvalidated parent, an ancestry
+cycle, or excessive depth leave the identity reportable with a named reason and
+cap confidence at `Medium`; missing evidence is never detachment. A zero start
+time is unverifiable and is never reported.
+
+Attachment evidence yields one of four verdicts. `Interactive` means a
+controlling terminal was observed on the process or a validated ancestor.
+`NonInteractiveWrapper` means a shell label was validated in the ancestry
+without a controlling terminal. `Detached` means a controlling terminal was
+positively absent across a validated chain that reaches the root.
+`Unknown(gap)` names the evidence that prevents a stronger verdict. A parent
+relationship is trusted only when the parent's start time comes from the same
+scan. On macOS the collector reads process group, controlling terminal device
+and terminal foreground group with one `proc_pidinfo` call per process; the
+platform exposes no session id. On Linux it reads the same fields from
+`/proc/<pid>/stat`. A denied or malformed read reports unknown terminal
+metadata, not absence. A background PTY has a controlling terminal exactly like
+one a person watches, so this evidence alone cannot tell them apart.
+
+### Evaluation records and explanations
+Once the observation window is ready, each process tick produces one
+evaluation record per process per detector, with a named outcome. The daemon caches at most 1024 records, the process limit, for
+that tick. The records never cross the socket as raw session evidence: `wok
+explain` serves typed reasons, verdicts and detector outcomes from the cached
+tick only, resolves a PID against that tick, and reports an unobserved PID as
+`not_observed`. An explanation is evidence only; it never authorizes a process
+action. Dismissals of advisory findings are in-memory and daemon-lifetime only;
+a daemon restart clears them. A dismissal is keyed by the complete finding
+identity and expires when that `(pid, start_time_secs)` is absent from a process
+sample, so a reused PID never inherits a dismissal. The registry is bounded.
+The raw findings stay cached; only the served suggestions view omits dismissed
+findings.
 
 ### Process-action preflight
 
@@ -96,7 +145,7 @@ applies the signal to whichever process holds the PID when the signal is sent;
 macOS has no `pidfd`, so identity-safe signalling is not atomic. Prohibited:
 SIGKILL, escalation, retry, force, sudo, bulk actions, and advisor-triggered
 actions. The preflight performs no lookup of its own. The close requests carry its
-typed result over the socket, and protocol version `1` is unchanged.
+typed result over the socket; the protocol is at version 2.
 
 The daemon runs preflight itself, on its latest cached scan, which supplies the
 processes, provenance, and monitor identity together. A separate read-only
@@ -122,7 +171,9 @@ Flow:
    the reference, process name, owner UID when known, verdict, reasons,
    observation age, and the line `nothing was executed; no signal was sent`.
    Evidence older than two process intervals (10 seconds at the default
-   interval) is stale.
+   interval) is stale. Preflight denies a non-actionable kind with
+   `not_actionable` after the observation, exit and reuse checks, so
+   an advisory-only kind never reaches eligibility.
 3. A denied or stale preview ends with `aborted: no action was requested` and
    exit 1. No prompt appears.
 4. Otherwise the command prints `Type yes to request SIGTERM for <reference>:`.
@@ -157,5 +208,7 @@ Safety limits. The command sends at most one SIGTERM per run. It never sends
 SIGKILL, retries, escalates, uses sudo, or acts on several processes. Background
 sampling, advisory findings, and any Kitty rendering stay read-only. A requested
 signal is not an exit: the kernel applies it to whichever process holds the PID at
-delivery, and macOS has no `pidfd` to close that gap. A dismissed finding can still
-be closed by its full reference; the preview shows its current evidence.
+delivery, and macOS has no `pidfd` to close that gap. `wok close` refuses a
+`detached` reference before connecting, as a courtesy; the core preflight is the
+guard. A dismissed memory finding can still be closed by its full reference; the
+preview shows its current evidence.

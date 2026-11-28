@@ -27,10 +27,14 @@ stop the check entirely.
 | `crates/syswatch-core` | Telemetry library |
 | `crates/syswatch-core/src/collector.rs` | System sampling |
 | `crates/syswatch-core/src/provenance.rs` | Internal process provenance metadata |
+| `crates/syswatch-core/src/session.rs` | Collector advisory terminal and session evidence |
 | `crates/syswatch-core/src/config.rs` | Validated monitoring intervals |
-| `crates/syswatch-core/src/detector.rs` | Advisory idle memory detector |
+| `crates/syswatch-core/src/detector.rs` | Advisory idle memory and detached-context detectors |
 | `crates/syswatch-core/src/findings.rs` | Advisory findings, evidence, and cached suggestions payload |
-| `crates/syswatch-core/src/eligibility.rs` | Protected-process and ancestry eligibility |
+| `crates/syswatch-core/src/advisory.rs` | Read-only report eligibility and attachment verdicts from one scan's evidence |
+| `crates/syswatch-core/src/eligibility.rs` | Action eligibility; separate from report eligibility in `advisory.rs` |
+| `crates/syswatch-core/src/evaluation.rs` | Per-process, per-detector evaluation records |
+| `crates/syswatch-core/src/explain.rs` | Evidence-only explanation types |
 | `crates/syswatch-core/src/history.rs` | Bounded process observation history |
 | `crates/syswatch-core/src/ipc.rs` | Daemon socket path resolution |
 | `crates/syswatch-core/src/lib.rs` | Public core modules and exports |
@@ -39,7 +43,7 @@ stop the check entirely.
 | `crates/syswatch-core/src/preflight.rs` | Dry-run process-action assessment and preview |
 | `crates/syswatch-core/src/action.rs` | Typed action service; requests one SIGTERM after a fresh allowed preflight |
 | `crates/syswatch-core/src/alerts.rs` | Alert eligibility policy with a fixed cooldown |
-| `crates/syswatch-core/src/protocol.rs` | Versioned protocol: monitoring requests are read-only; close requests are the only action requests |
+| `crates/syswatch-core/src/protocol.rs` | Protocol version 2: monitoring, dismiss and explain are read-only or non-action requests; close requests are the only action requests |
 | `crates/syswatch-core/src/update.rs` | Release tag comparison and the one-key dismissal state file |
 | `crates/syswatch-core/examples/snapshot.rs` | One-time snapshot example |
 | `crates/syswatch-daemon` | Foreground monitoring daemon |
