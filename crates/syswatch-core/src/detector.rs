@@ -335,7 +335,9 @@ fn detached_run(record: &ProcessRecord, now_ms: u64, config: &DetectorConfig) ->
     timestamps.dedup();
     let newest_ms = timestamps.last().copied().unwrap_or(0);
     let mut start = timestamps.len().saturating_sub(1);
-    while start > 0 && timestamps[start] - timestamps[start - 1] <= config.scan_interval_ms {
+    // Accept scheduler jitter, but not a missed tick: a gap of two intervals
+    // means one scan is missing, so the run cannot be called consecutive.
+    while start > 0 && timestamps[start] - timestamps[start - 1] < 2 * config.scan_interval_ms {
         start -= 1;
     }
     DetachedRun {
@@ -1076,10 +1078,13 @@ mod tests {
     use crate::advisory::AttachmentGap;
     use crate::session::SessionEvidence;
 
-    /// 61 scans at the default 5 s interval: a 300 s span.
+    /// 61 scans spaced 5,040 ms apart, as the scheduler produces them: a
+    /// 302.4 s span. The gap is above the nominal 5 s interval and below two
+    /// intervals, so a jittered run counts and a missed tick does not.
     fn detached_samples(cpu: f32, memory: u64) -> Vec<(u64, f32, u64)> {
+        const SAMPLE_GAP_MS: u64 = DEFAULT_SCAN_INTERVAL_MS + 40;
         (0..=60)
-            .map(|i| (i * DEFAULT_SCAN_INTERVAL_MS, cpu, memory))
+            .map(|i| (i * SAMPLE_GAP_MS, cpu, memory))
             .collect()
     }
 
@@ -1182,14 +1187,14 @@ mod tests {
         let history = detached_history(&samples);
         let rows = detached_rows(1);
         let session = detached_session(&[42, 50], Some(0));
-        let (findings, records) = run_detached(&history, &rows, &session, 300_000);
+        let (findings, records) = run_detached(&history, &rows, &session, 302_400);
 
         assert_eq!(findings.len(), 1);
         let finding = &findings[0];
         assert_eq!(finding.id.reference(), "42-1-detached");
         assert_eq!(finding.id.kind, FindingKind::Detached);
         assert_eq!(finding.confidence, Confidence::Medium);
-        assert_eq!(finding.observed_at_ms, 300_000);
+        assert_eq!(finding.observed_at_ms, 302_400);
         let evidence = finding.evidence.detachment.as_ref().unwrap();
         assert_eq!(evidence.run_scans, 61);
         assert_eq!(evidence.detached_scans, 61);
@@ -1197,7 +1202,7 @@ mod tests {
         assert!(
             finding
                 .explanation
-                .contains("61 consecutive scans over 300 s")
+                .contains("61 consecutive scans over 302 s")
         );
         assert!(finding.explanation.contains("sampled CPU"));
         for word in ["abandoned", "stale", "orphan", "kill", "SIGTERM", "safe"] {
@@ -1218,7 +1223,7 @@ mod tests {
         let history = detached_history(&detached_samples(0.0, 1_024));
         let rows = detached_rows(3);
         let session = detached_session(&[42, 50, 51, 52], Some(0));
-        let (findings, _) = run_detached(&history, &rows, &session, 300_000);
+        let (findings, _) = run_detached(&history, &rows, &session, 302_400);
 
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].confidence, Confidence::High);
@@ -1241,7 +1246,7 @@ mod tests {
         let history = detached_history(&samples);
         let rows = detached_rows(1);
         let session = detached_session(&[42, 50], Some(0));
-        let (findings, _) = run_detached(&history, &rows, &session, 300_000);
+        let (findings, _) = run_detached(&history, &rows, &session, 302_400);
 
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].confidence, Confidence::Medium);
@@ -1263,13 +1268,13 @@ mod tests {
 
         let single = detached_history(&[(300_000, 0.0, 1_024)]);
         assert_eq!(
-            rejection_for(&single, &rows, &session, 300_000),
+            rejection_for(&single, &rows, &session, 302_400),
             RejectionReason::DetachedRunTooShort
         );
 
         let short_run = detached_history(&detached_samples(0.0, 1_024)[..12]);
         assert_eq!(
-            rejection_for(&short_run, &rows, &session, 55_000),
+            rejection_for(&short_run, &rows, &session, 55_440),
             RejectionReason::DetachedSpanTooShort
         );
 
@@ -1286,7 +1291,7 @@ mod tests {
         let rows = detached_rows(1);
         let session = detached_session(&[42, 50], Some(0));
         assert_eq!(
-            rejection_for(&history, &rows, &session, 300_000),
+            rejection_for(&history, &rows, &session, 302_400),
             RejectionReason::NoDetachedCorroborator
         );
     }
@@ -1298,7 +1303,7 @@ mod tests {
 
         let no_session = BTreeMap::new();
         assert_eq!(
-            rejection_for(&history, &rows, &no_session, 300_000),
+            rejection_for(&history, &rows, &no_session, 302_400),
             RejectionReason::AttachmentUnknown(AttachmentGap::MissingSessionEvidence)
         );
 
@@ -1400,7 +1405,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            rejection_for(&history, &scan(rows), &session, 300_000),
+            rejection_for(&history, &scan(rows), &session, 302_400),
             RejectionReason::AttachmentUnknown(AttachmentGap::AncestryTooDeep)
         );
     }
@@ -1459,11 +1464,11 @@ mod tests {
         let rows = detached_rows(1);
         let session = detached_session(&[42, 50], Some(0));
         assert_eq!(
-            rejection_for(&history, &rows, &session, 300_000),
+            rejection_for(&history, &rows, &session, 302_400),
             RejectionReason::NoDetachedCorroborator
         );
         assert_eq!(
-            rejection_for(&history, &rows, &BTreeMap::new(), 300_000),
+            rejection_for(&history, &rows, &BTreeMap::new(), 302_400),
             RejectionReason::AttachmentUnknown(AttachmentGap::MissingSessionEvidence)
         );
     }
@@ -1478,7 +1483,7 @@ mod tests {
         );
         let session = detached_session(&[42], Some(0));
         assert_eq!(
-            rejection_for(&history, &rows, &session, 300_000),
+            rejection_for(&history, &rows, &session, 302_400),
             RejectionReason::NotReportable(vec![
                 ReportReason::PrivilegedOwner,
                 ReportReason::SystemOwner,
@@ -1504,8 +1509,8 @@ mod tests {
         );
         let mut reuse = process(0.0, 1_024);
         reuse.start_time_secs = 2_000;
-        history.record_scan(300_005, &[reuse.clone()]);
-        history.record_scan(300_010, &[reuse]);
+        history.record_scan(302_405, &[reuse.clone()]);
+        history.record_scan(302_410, &[reuse]);
         rows.insert(
             (42, 2_000),
             provenance(42, 2_000, Some(501), ParentContext::NoParent, "worker"),
@@ -1526,7 +1531,7 @@ mod tests {
                 )
             })
             .collect();
-        let (findings, records) = run_detached(&history, &rows, &session, 300_010);
+        let (findings, records) = run_detached(&history, &rows, &session, 302_410);
         assert!(findings.is_empty(), "{findings:?}");
         let reused = records
             .iter()
@@ -1543,8 +1548,8 @@ mod tests {
         let history = detached_history(&detached_samples(2.5, DEFAULT_MIN_MEMORY_BYTES));
         let rows = detached_rows(3);
         let session = detached_session(&[42, 50, 51, 52], Some(0));
-        let first = run_detached(&history, &rows, &session, 300_000);
-        assert_eq!(first, run_detached(&history, &rows, &session, 300_000));
+        let first = run_detached(&history, &rows, &session, 302_400);
+        assert_eq!(first, run_detached(&history, &rows, &session, 302_400));
         assert_eq!(first.1.len(), rows.len());
         assert!(
             first
