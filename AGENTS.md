@@ -70,8 +70,11 @@ snapshots or IPC. Environment variables are not collected. Provenance is not
 serialized. The daemon stores each scan's provenance with that scan's processes
 (`ProcessScan`), so in-daemon preflight observes one scan. Provenance never
 crosses the socket: a separate reply could read a newer scan than the processes
-it describes. A parent relationship is trustworthy only when the parent's start
-time comes from the same scan. A zero start time is an unverifiable identity:
+it describes. Session evidence is also collector advisory metadata keyed by
+`(pid, start_time_secs)`. It carries process group, controlling terminal and
+terminal foreground group, contains no argv or environment data, and never
+crosses the socket. A parent relationship is trustworthy only when the parent's
+start time comes from the same scan. A zero start time is an unverifiable identity:
 advisory findings and eligibility exclude it, while read-only telemetry still
 shows it. A matching PID or program label does not validate identity.
 
@@ -79,9 +82,12 @@ The daemon evaluates advisory findings during process sampling and serves the
 most recent cached result through the read-only `suggestions` request. Requests
 never recompute findings. The reply carries finding identity, confidence,
 timestamps, explanation, and aggregate numeric evidence only; it contains no
-process names, paths, argv, or environment data.
+process names, paths, argv, or environment data. `wok explain <pid> [--start
+<secs>]` serves cached evaluation records as typed reasons; an explanation is
+evidence only and never authorizes a process action.
 
-Dismissals of advisory findings are in-memory and daemon-lifetime only; a
+Dismissals of advisory findings are reachable through `wok dismiss <reference>`,
+but are in-memory and daemon-lifetime only; a
 daemon restart clears them. A dismissal is keyed by the complete finding
 identity `(pid, start_time_secs, kind)` and expires when that
 `(pid, start_time_secs)` is absent from a process sample, so a reused PID never
@@ -118,9 +124,12 @@ The crate does not detect stale processes and never forces termination. It reque
 stale-process detection must use evidence. Parent PID 1 alone does not show
 that a process is abandoned. Process termination requires explicit safeguards
 and confirmation. Advisory findings describe observed evidence and never
-authorize a process action. The eligibility assessment decides only whether a
-process may be considered by a later advisory rule. It reads no CPU, memory,
-or lifetime signal, and unknown terminal association does not mean detached.
+authorize a process action. Report eligibility and action eligibility are
+separate. Report eligibility decides whether a process may appear in a read-only
+finding; action eligibility decides whether a later advisory rule may consider
+it. A finding kind declares action eligibility: only `memory` is eligible, and
+new kinds default to false. Action eligibility reads no CPU, memory, or lifetime
+signal, and unknown terminal association does not mean detached.
 A zero start time is insufficient identity for advice; `Unknown` there is not
 evidence that the process is abandoned. A preflight assessment decides only
 whether a later confirmation may be offered; it sends no signal and is never
