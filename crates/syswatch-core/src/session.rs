@@ -199,3 +199,98 @@ fn platform_read(pid: u32) -> Option<RawSession> {
 fn platform_read(_pid: u32) -> Option<RawSession> {
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{RawSession, SessionEvidence, TerminalEvidence, collect_session_evidence};
+
+    fn evidence(tty: Option<i64>) -> SessionEvidence {
+        SessionEvidence {
+            pid: 42,
+            start_time_secs: 1_700_000_000,
+            pgrp: Some(100),
+            session: Some(200),
+            tty,
+            tpgid: Some(300),
+        }
+    }
+
+    #[test]
+    fn proc_stat_parses_terminal_fields() {
+        let parsed = super::parse_proc_stat("1234 (worker) S 1 100 200 34816 300 0 0 0 0")
+            .expect("valid stat row");
+        assert_eq!(
+            parsed,
+            RawSession {
+                pgrp: Some(100),
+                session: Some(200),
+                tty: Some(34816),
+                tpgid: Some(300),
+            }
+        );
+    }
+
+    #[test]
+    fn proc_stat_handles_parentheses_and_spaces_in_comm() {
+        let parsed = super::parse_proc_stat("9 (a b) (c) S 1 2 3 4 5 6").expect("valid stat row");
+        assert_eq!(parsed.pgrp, Some(2));
+        assert_eq!(parsed.session, Some(3));
+        assert_eq!(parsed.tty, Some(4));
+        assert_eq!(parsed.tpgid, Some(5));
+    }
+
+    #[test]
+    fn proc_stat_without_controlling_terminal_is_absent() {
+        let parsed = super::parse_proc_stat("1234 (worker) S 1 100 200 0 -1 0 0 0 0")
+            .expect("valid stat row");
+        assert_eq!(parsed.tty, Some(0));
+        assert_eq!(parsed.tpgid, Some(-1));
+        let row = SessionEvidence {
+            pid: 1234,
+            start_time_secs: 100,
+            pgrp: parsed.pgrp,
+            session: parsed.session,
+            tty: parsed.tty,
+            tpgid: parsed.tpgid,
+        };
+        assert_eq!(row.terminal(), TerminalEvidence::Absent);
+    }
+
+    #[test]
+    fn malformed_proc_stat_row_is_unavailable() {
+        assert_eq!(super::parse_proc_stat("1234 (worker) S 1"), None);
+        assert_eq!(super::parse_proc_stat("1234 (worker) S 1 2 3 x 5"), None);
+        assert_eq!(super::parse_proc_stat("1234 worker S 1 2 3 4 5"), None);
+    }
+
+    #[test]
+    fn terminal_derivation_distinguishes_absent_from_unknown() {
+        assert_eq!(evidence(Some(34816)).terminal(), TerminalEvidence::Present);
+        assert_eq!(evidence(Some(0)).terminal(), TerminalEvidence::Absent);
+        assert_eq!(evidence(Some(-1)).terminal(), TerminalEvidence::Absent);
+        assert_eq!(evidence(None).terminal(), TerminalEvidence::Unknown);
+    }
+
+    #[test]
+    fn collection_is_bounded_by_the_limit() {
+        let identities = (0..50).map(|pid| (pid, 1_000 + u64::from(pid)));
+        let map = collect_session_evidence(identities, 8);
+        assert_eq!(map.len(), 8);
+        assert!(map.contains_key(&(0, 1_000)));
+        assert!(map.contains_key(&(7, 1_007)));
+        assert!(!map.contains_key(&(8, 1_008)));
+    }
+
+    #[test]
+    fn identity_matches_the_map_key() {
+        let map = collect_session_evidence([(42, 99)], 4);
+        let row = &map[&(42, 99)];
+        assert_eq!(row.identity(), (42, 99));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bsd_info_layout_matches_the_sdk() {
+        assert_eq!(std::mem::size_of::<super::ProcBsdInfo>(), 136);
+    }
+}
