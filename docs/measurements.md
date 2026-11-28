@@ -106,7 +106,7 @@ positively absent across a validated chain that reaches the root.
 `Unknown(gap)` names the evidence that prevents a stronger verdict. A parent
 relationship is trusted only when the parent's start time comes from the same
 scan. On macOS the collector reads process group, controlling terminal device
-and terminal foreground group with one `proc_pidinfo` call per process; the
+and terminal foreground group with one `sysctl` call per process; the
 platform exposes no session id. On Linux it reads the same fields from
 `/proc/<pid>/stat`. A denied or malformed read reports unknown terminal
 metadata, not absence. A background PTY has a controlling terminal exactly like
