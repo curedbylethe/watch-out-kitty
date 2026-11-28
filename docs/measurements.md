@@ -55,8 +55,9 @@ usage at or below 1.0% across at least six valid samples spanning at least
 old. At the default 5-second interval, the 64-observation cap permits about
 315 seconds of retained evidence. The detector reports the observed span.
 The detached-context detector requires a `Detached` attachment verdict on at
-least 12 consecutive scans no more than the 5-second process interval apart,
-spanning at least 300 seconds. One corroborator must accompany the run:
+least 12 consecutive scans fewer than two process intervals apart (so scheduler
+jitter counts but a missed tick does not), spanning at least 300 seconds. One
+corroborator must accompany the run:
 sampled CPU above the 1% idle ceiling, sampled memory at or above the 256 MiB
 floor, or at least 3 validated ancestry links that reach the root without a
 controlling terminal. Confidence is `High` only for the ancestry-chain
