@@ -329,3 +329,312 @@ pub fn assess(
         owner_uid,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eligibility::{self, EligibilityReason, EligibilityState, MAX_ANCESTRY_DEPTH};
+    use crate::provenance::ParentContext;
+
+    type ProvenanceScan = BTreeMap<(u32, u64), ProcessProvenance>;
+    type SessionScan = BTreeMap<(u32, u64), SessionEvidence>;
+
+    fn process(
+        pid: u32,
+        start_time_secs: u64,
+        parent: ParentContext,
+        program: Option<&str>,
+        owner_uid: Option<u32>,
+    ) -> ProcessProvenance {
+        ProcessProvenance {
+            pid,
+            start_time_secs,
+            executable: None,
+            program: program.map(str::to_owned),
+            owner_uid,
+            parent,
+        }
+    }
+
+    fn session(pid: u32, start_time_secs: u64, tty: Option<i64>) -> SessionEvidence {
+        SessionEvidence {
+            pid,
+            start_time_secs,
+            pgrp: None,
+            session: None,
+            tty,
+            tpgid: None,
+        }
+    }
+
+    fn scan(rows: Vec<ProcessProvenance>) -> ProvenanceScan {
+        rows.into_iter().map(|row| (row.identity(), row)).collect()
+    }
+
+    fn evidence(rows: Vec<SessionEvidence>) -> SessionScan {
+        rows.into_iter().map(|row| (row.identity(), row)).collect()
+    }
+
+    fn resolved(pid: u32, start_time_secs: u64) -> ParentContext {
+        ParentContext::Resolved {
+            pid,
+            start_time_secs,
+        }
+    }
+
+    // launchd -> Claude host -> Claude worker -> noninteractive zsh -> Python server.
+    fn regression_fixture() -> (ProvenanceScan, SessionScan) {
+        let rows = vec![
+            process(1, 1, ParentContext::NoParent, None, Some(0)),
+            process(2, 1, resolved(1, 1), Some("claude"), Some(501)),
+            process(3, 1, resolved(2, 1), Some("claude"), Some(501)),
+            process(4, 1, resolved(3, 1), Some("zsh"), Some(501)),
+            process(5, 1, resolved(4, 1), Some("python3"), Some(501)),
+        ];
+        let terminals = rows
+            .iter()
+            .map(|row| session(row.pid, row.start_time_secs, Some(0)))
+            .collect();
+        (scan(rows), evidence(terminals))
+    }
+
+    #[test]
+    fn shell_wrapper_is_reportable_while_action_eligibility_stays_protected() {
+        let (provenance, session) = regression_fixture();
+        let report = assess((5, 1), &provenance, &session, None);
+        assert_eq!(report.state, ReportState::Reportable);
+        assert_eq!(
+            report.attachment.verdict,
+            AttachmentVerdict::NonInteractiveWrapper
+        );
+        assert_eq!(
+            report.attachment.terminal_ancestor,
+            Some(AttachmentAncestor {
+                identity: (4, 1),
+                program: "zsh".into(),
+            })
+        );
+        assert!(
+            !report
+                .reasons
+                .contains(&ReportReason::MissingSessionEvidence)
+        );
+
+        let action = eligibility::assess((5, 1), &provenance, None);
+        assert_eq!(action.state, EligibilityState::Protected);
+        assert!(action.reasons.contains(&EligibilityReason::ActiveTerminal));
+    }
+
+    #[test]
+    fn interactive_kitty_and_zsh_suppress() {
+        let rows = vec![
+            process(1, 1, ParentContext::NoParent, None, Some(0)),
+            process(2, 1, resolved(1, 1), Some("kitty"), Some(501)),
+            process(3, 1, resolved(2, 1), Some("zsh"), Some(501)),
+            process(4, 1, resolved(3, 1), Some("worker"), Some(501)),
+        ];
+        let session = evidence(vec![
+            session(1, 1, Some(0)),
+            session(2, 1, Some(1)),
+            session(3, 1, Some(1)),
+            session(4, 1, Some(0)),
+        ]);
+        let report = assess((4, 1), &scan(rows), &session, None);
+        assert_eq!(report.state, ReportState::Suppressed);
+        assert_eq!(report.attachment.verdict, AttachmentVerdict::Interactive);
+        assert!(
+            report
+                .reasons
+                .contains(&ReportReason::InteractiveAncestorTerminal)
+        );
+    }
+
+    #[test]
+    fn launchd_service_is_reportable_and_detached() {
+        let rows = vec![
+            process(1, 1, ParentContext::NoParent, None, Some(0)),
+            process(2, 1, resolved(1, 1), Some("worker"), Some(501)),
+        ];
+        let session = evidence(vec![session(1, 1, Some(0)), session(2, 1, Some(0))]);
+        let report = assess((2, 1), &scan(rows), &session, None);
+        assert_eq!(report.state, ReportState::Reportable);
+        assert_eq!(report.attachment.verdict, AttachmentVerdict::Detached);
+        assert!(report.reasons.is_empty());
+    }
+
+    #[test]
+    fn tmux_session_is_interactive_and_server_is_detached() {
+        let rows = vec![
+            process(1, 1, ParentContext::NoParent, None, Some(0)),
+            process(2, 1, resolved(1, 1), Some("tmux"), Some(501)),
+            process(3, 1, resolved(2, 1), Some("bash"), Some(501)),
+            process(4, 1, resolved(3, 1), Some("worker"), Some(501)),
+        ];
+        let session = evidence(vec![
+            session(1, 1, Some(0)),
+            session(2, 1, Some(0)),
+            session(3, 1, Some(7)),
+            session(4, 1, Some(7)),
+        ]);
+        let rows = scan(rows);
+        let report = assess((3, 1), &rows, &session, None);
+        assert_eq!(report.state, ReportState::Suppressed);
+        assert_eq!(report.attachment.verdict, AttachmentVerdict::Interactive);
+        assert!(report.reasons.contains(&ReportReason::InteractiveTerminal));
+
+        let server = assess((2, 1), &rows, &session, None);
+        assert_eq!(server.state, ReportState::Reportable);
+        assert_eq!(server.attachment.verdict, AttachmentVerdict::Detached);
+    }
+
+    #[test]
+    fn unknown_tty_metadata_is_reportable_with_a_named_gap() {
+        let rows = scan(vec![process(
+            42,
+            1,
+            ParentContext::NoParent,
+            Some("worker"),
+            Some(501),
+        )]);
+        let report = assess((42, 1), &rows, &evidence(vec![session(42, 1, None)]), None);
+        assert_eq!(report.state, ReportState::Reportable);
+        assert_eq!(report.attachment.terminal, TerminalEvidence::Unknown);
+        assert_eq!(
+            report.attachment.verdict,
+            AttachmentVerdict::Unknown(AttachmentGap::MissingSessionEvidence)
+        );
+        assert!(
+            report
+                .reasons
+                .contains(&ReportReason::MissingSessionEvidence)
+        );
+    }
+
+    #[test]
+    fn reused_pid_does_not_borrow_session_evidence() {
+        let rows = scan(vec![process(
+            42,
+            9,
+            ParentContext::NoParent,
+            Some("worker"),
+            Some(501),
+        )]);
+        let stale = evidence(vec![session(42, 7, Some(1))]);
+        let report = assess((42, 9), &rows, &stale, None);
+        assert_eq!(report.state, ReportState::Reportable);
+        assert_eq!(report.attachment.terminal, TerminalEvidence::Unknown);
+        assert_eq!(
+            report.attachment.verdict,
+            AttachmentVerdict::Unknown(AttachmentGap::MissingSessionEvidence)
+        );
+        assert!(
+            report
+                .reasons
+                .contains(&ReportReason::MissingSessionEvidence)
+        );
+    }
+
+    #[test]
+    fn ancestry_cycle_is_reportable_but_never_detached() {
+        let rows = scan(vec![
+            process(42, 1, resolved(43, 1), Some("worker"), Some(501)),
+            process(43, 1, resolved(42, 1), Some("worker"), Some(501)),
+        ]);
+        let session = evidence(vec![session(42, 1, Some(0)), session(43, 1, Some(0))]);
+        let report = assess((42, 1), &rows, &session, None);
+        assert_eq!(report.state, ReportState::Reportable);
+        assert_eq!(
+            report.attachment.verdict,
+            AttachmentVerdict::Unknown(AttachmentGap::AncestryCycle)
+        );
+        assert!(report.reasons.contains(&ReportReason::AncestryCycle));
+    }
+
+    #[test]
+    fn excessive_depth_is_reportable_but_never_detached() {
+        let count = MAX_ANCESTRY_DEPTH + 2;
+        let rows = (0..count)
+            .map(|index| {
+                let pid = 100 + index;
+                let parent = if index + 1 < count {
+                    resolved(pid + 1, 1)
+                } else {
+                    ParentContext::NoParent
+                };
+                process(pid, 1, parent, Some("worker"), Some(501))
+            })
+            .collect();
+        let session = evidence(
+            (0..count)
+                .map(|index| session(100 + index, 1, Some(0)))
+                .collect(),
+        );
+        let report = assess((100, 1), &scan(rows), &session, None);
+        assert_eq!(report.state, ReportState::Reportable);
+        assert_eq!(
+            report.attachment.verdict,
+            AttachmentVerdict::Unknown(AttachmentGap::AncestryTooDeep)
+        );
+        assert!(report.reasons.contains(&ReportReason::AncestryTooDeep));
+    }
+
+    #[test]
+    fn terminal_program_itself_is_interactive_only_with_a_terminal() {
+        let rows = scan(vec![process(
+            42,
+            1,
+            ParentContext::NoParent,
+            Some("zsh"),
+            Some(501),
+        )]);
+        let interactive = assess(
+            (42, 1),
+            &rows,
+            &evidence(vec![session(42, 1, Some(1))]),
+            None,
+        );
+        assert_eq!(interactive.state, ReportState::Suppressed);
+        assert_eq!(
+            interactive.attachment.verdict,
+            AttachmentVerdict::Interactive
+        );
+        assert!(
+            interactive
+                .reasons
+                .contains(&ReportReason::InteractiveTerminal)
+        );
+
+        let detached = assess(
+            (42, 1),
+            &rows,
+            &evidence(vec![session(42, 1, Some(0))]),
+            None,
+        );
+        assert_eq!(detached.state, ReportState::Reportable);
+        assert_eq!(detached.attachment.verdict, AttachmentVerdict::Detached);
+        assert!(detached.reasons.contains(&ReportReason::OwnTerminalProgram));
+    }
+
+    #[test]
+    fn zero_start_time_is_never_reported() {
+        let rows = scan(vec![process(
+            42,
+            0,
+            ParentContext::NoParent,
+            Some("worker"),
+            Some(501),
+        )]);
+        let report = assess(
+            (42, 0),
+            &rows,
+            &evidence(vec![session(42, 0, Some(1))]),
+            None,
+        );
+        assert_eq!(report.state, ReportState::Suppressed);
+        assert_eq!(report.reasons, vec![ReportReason::UnverifiableIdentity]);
+        assert_eq!(
+            report.attachment.verdict,
+            AttachmentVerdict::Unknown(AttachmentGap::UnverifiableIdentity)
+        );
+    }
+}
