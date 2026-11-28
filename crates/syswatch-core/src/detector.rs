@@ -5,7 +5,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::eligibility::{self, EligibilityState};
+use crate::advisory::{self, ReportReason, ReportState};
+use crate::eligibility;
 use crate::findings::{self, AdvisoryFinding, Confidence, FindingEvidence, FindingId, FindingKind};
 use crate::history::ProcessHistory;
 use crate::provenance::ProcessProvenance;
@@ -148,17 +149,19 @@ pub fn detect_idle_memory_consumers(
 ) -> Vec<AdvisoryFinding> {
     let monitor = eligibility::monitor_identity(provenance);
     let mut findings = Vec::new();
+    // shortcut: this signature has no session map, so every report carries
+    // MissingSessionEvidence; stage 05 passes the scan's map and restores High.
+    let session = BTreeMap::new();
     for candidate in idle_memory_candidates(history, now_ms, config) {
-        if eligibility::assess(candidate.identity, provenance, monitor).state
-            != EligibilityState::Eligible
-        {
+        let report = advisory::assess(candidate.identity, provenance, &session, monitor);
+        if report.state != ReportState::Reportable {
             continue;
         }
         let Some(record) = history.get(candidate.identity) else {
             continue;
         };
         let evidence = FindingEvidence::from_record(record);
-        let confidence = if evidence
+        let mut confidence = if evidence
             .cpu
             .as_ref()
             .is_some_and(|cpu| cpu.valid_samples == evidence.sample_count)
@@ -167,6 +170,17 @@ pub fn detect_idle_memory_consumers(
         } else {
             Confidence::Medium
         };
+        if report.reasons.iter().any(|reason| {
+            matches!(
+                reason,
+                ReportReason::MissingSessionEvidence
+                    | ReportReason::AncestryIncomplete
+                    | ReportReason::AncestryCycle
+                    | ReportReason::AncestryTooDeep
+            )
+        }) {
+            confidence = Confidence::Medium;
+        }
         findings.push(AdvisoryFinding {
             id: FindingId {
                 pid: candidate.identity.0,
@@ -436,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn active_terminal_chain_is_excluded() {
+    fn shell_ancestor_without_terminal_evidence_is_reported() {
         let h = history(&samples(0.0, DEFAULT_MIN_MEMORY_BYTES));
         let rows = scan(vec![
             provenance(
@@ -451,11 +465,13 @@ mod tests {
             ),
             provenance(50, 1, Some(501), ParentContext::NoParent, "zsh"),
         ]);
-        assert!(detect(&h, &rows).is_empty());
+        let findings = detect(&h, &rows);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].confidence, Confidence::Medium);
     }
 
     #[test]
-    fn standalone_terminal_program_is_excluded() {
+    fn terminal_program_label_without_terminal_evidence_is_reported() {
         let h = history(&samples(0.0, DEFAULT_MIN_MEMORY_BYTES));
         for label in ["zsh", "bash", "kitty", "tmux"] {
             let rows = scan(vec![provenance(
@@ -465,7 +481,9 @@ mod tests {
                 ParentContext::NoParent,
                 label,
             )]);
-            assert!(detect(&h, &rows).is_empty(), "{label}");
+            let findings = detect(&h, &rows);
+            assert_eq!(findings.len(), 1, "{label}");
+            assert_eq!(findings[0].confidence, Confidence::Medium, "{label}");
         }
     }
 
@@ -508,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_ancestry_is_excluded() {
+    fn unknown_ancestry_is_reported_with_capped_confidence() {
         let h = history(&samples(0.0, DEFAULT_MIN_MEMORY_BYTES));
         let rows = scan(vec![provenance(
             42,
@@ -517,7 +535,9 @@ mod tests {
             ParentContext::PidOnly(50),
             "worker",
         )]);
-        assert!(detect(&h, &rows).is_empty());
+        let findings = detect(&h, &rows);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].confidence, Confidence::Medium);
     }
 
     #[test]
@@ -559,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn confidence_is_medium_with_a_warm_up_sample_and_high_when_all_are_valid() {
+    fn missing_session_evidence_caps_confidence_at_medium() {
         let h = history(&samples(0.0, DEFAULT_MIN_MEMORY_BYTES));
         let rows = scan(vec![eligible(42, 1)]);
         assert_eq!(detect(&h, &rows)[0].confidence, Confidence::Medium);
@@ -573,7 +593,7 @@ mod tests {
         assert_eq!(
             detect_idle_memory_consumers(&h, 144_000, &rows, &DetectorConfig::default())[0]
                 .confidence,
-            Confidence::High
+            Confidence::Medium
         );
     }
 
