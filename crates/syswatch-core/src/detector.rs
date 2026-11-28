@@ -5,10 +5,10 @@
 //! is evaluated from the current scan's evidence across the observation window
 //! and is not retained per scan.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::advisory::{self, AttachmentVerdict, ReportReason, ReportState};
-use crate::eligibility::{self, AncestryOutcome};
+use crate::eligibility::AncestryOutcome;
 use crate::evaluation::{
     Detector, EvaluationOutcome, EvaluationRecord, EvaluationView, RejectionReason,
 };
@@ -17,7 +17,6 @@ use crate::findings::{
     FindingId, FindingKind,
 };
 use crate::history::{ProcessHistory, ProcessRecord};
-use crate::provenance::ProcessProvenance;
 
 /// Default minimum memory, in bytes (256 MiB).
 pub const DEFAULT_MIN_MEMORY_BYTES: u64 = 268_435_456;
@@ -510,7 +509,10 @@ impl Detector for DetachedContextDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eligibility;
+    use crate::provenance::ProcessProvenance;
     use crate::snapshot::ProcessSnapshot;
+    use std::collections::BTreeMap;
     fn process(cpu: f32, memory: u64) -> ProcessSnapshot {
         ProcessSnapshot {
             pid: 42,
