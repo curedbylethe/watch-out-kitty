@@ -330,7 +330,7 @@ mod tests {
         FindingId {
             pid,
             start_time_secs,
-            kind: crate::findings::FindingKind::Cpu,
+            kind: crate::findings::FindingKind::Memory,
         }
     }
 
@@ -384,6 +384,70 @@ mod tests {
         assert_eq!(sender.calls, vec![(42, 1)]);
     }
 
+    /// An admission that bypasses `preflight::assess`, to prove delivery re-checks.
+    fn forged_admission(target: FindingId, scan: &Scan) -> PreflightAssessment {
+        PreflightAssessment {
+            finding: target,
+            action: RequestedAction::Close,
+            conclusion: PreflightConclusion::AllowedForConfirmation,
+            reasons: Vec::new(),
+            owner_uid: Some(501),
+            observation_age_ms: Some(NOW_MS - scan.observed_at_ms),
+        }
+    }
+
+    fn detached_finding(pid: u32, start_time_secs: u64) -> FindingId {
+        FindingId {
+            kind: crate::findings::FindingKind::Detached,
+            ..finding(pid, start_time_secs)
+        }
+    }
+
+    #[test]
+    fn detached_kind_delivers_no_signal_even_with_forged_admission() {
+        let scan = Scan::one(42, 1, 501, OBSERVED_MS);
+        let target = detached_finding(42, 1);
+        let admitted = forged_admission(target, &scan);
+        assert_eq!(
+            admitted.conclusion,
+            PreflightConclusion::AllowedForConfirmation
+        );
+        assert_eq!(
+            assess_scan(target, Some(&scan)).reasons,
+            vec![PreflightReason::NotActionable]
+        );
+        let mut sender = sender(SignalDelivery::Requested);
+        assert_eq!(
+            run(target, &admitted, &scan, &mut sender),
+            denied(vec![ActionDenial::Preflight(
+                PreflightReason::NotActionable
+            )])
+        );
+        assert!(sender.calls.is_empty());
+    }
+
+    #[test]
+    fn crafted_detached_action_request_delivers_no_signal() {
+        let scan = Scan::one(42, 1, 501, OBSERVED_MS);
+        let target = detached_finding(42, 1);
+        let admitted = forged_admission(target, &scan);
+        let request = ActionRequest {
+            finding: target,
+            now_ms: NOW_MS,
+            max_preflight_age_ms: MAX_AGE_MS,
+            max_observation_age_ms: MAX_AGE_MS,
+            caller_uid: 501,
+        };
+        let mut sender = sender(SignalDelivery::Requested);
+        assert_eq!(
+            execute(&request, &admitted, &scan.observation(), &mut sender),
+            denied(vec![ActionDenial::Preflight(
+                PreflightReason::NotActionable
+            )])
+        );
+        assert!(sender.calls.is_empty());
+    }
+
     #[test]
     fn privileged_admitted_identity_is_denied_without_send() {
         let scan = Scan::one(42, 1, 0, OBSERVED_MS);
@@ -420,14 +484,9 @@ mod tests {
     #[test]
     fn admitted_other_identity_is_mismatch_without_send() {
         let delivery = Scan::one(42, 1, 501, OBSERVED_MS);
-        let others = [
-            finding(43, 1),
-            finding(42, 2),
-            FindingId {
-                kind: crate::findings::FindingKind::Memory,
-                ..finding(42, 1)
-            },
-        ];
+        // Only a memory finding can be admitted, so a kind-only difference
+        // cannot produce an admitted identity any more.
+        let others = [finding(43, 1), finding(42, 2)];
         for other in others {
             let other_scan = Scan::one(other.pid, other.start_time_secs, 501, OBSERVED_MS);
             let admitted = assess_scan(other, Some(&other_scan));

@@ -139,9 +139,6 @@ impl FindingKind {
     ///
     /// Only a memory finding has a documented close path. All other kinds are
     /// read-only advice.
-    // shortcut: preflight enforcement lands in the next change; kept callable
-    // here so the predicate ships with its kind.
-    #[allow(dead_code)]
     pub(crate) fn action_eligible(self) -> bool {
         matches!(self, Self::Memory)
     }

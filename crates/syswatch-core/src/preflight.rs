@@ -81,6 +81,8 @@ pub enum PreflightReason {
     IdentityReused,
     /// The requested start time is zero, so the identity cannot be verified.
     UnverifiableIdentity,
+    /// The finding kind is read-only and cannot be offered any process action.
+    NotActionable,
     /// Eligibility protected or could not verify the process. Carries the eligibility code.
     Ineligible(EligibilityReason),
 }
@@ -105,7 +107,7 @@ pub struct PreflightAssessment {
 /// Assesses whether a finding identity may be offered to a later confirmation step.
 ///
 /// Rules run in a fixed order: zero start time, missing observation, stale
-/// observation, PID lookup, then eligibility.
+/// observation, PID lookup, finding kind, then eligibility.
 pub fn assess(
     request: &PreflightRequest,
     observation: Option<&PreflightObservation<'_>>,
@@ -163,6 +165,13 @@ fn decide(
         return (
             PreflightConclusion::Denied,
             vec![PreflightReason::IdentityReused],
+        );
+    }
+    // A non-actionable kind is refused before eligibility is consulted.
+    if !finding.kind.action_eligible() {
+        return (
+            PreflightConclusion::Denied,
+            vec![PreflightReason::NotActionable],
         );
     }
 
@@ -237,6 +246,7 @@ pub fn reason_text(reason: &PreflightReason) -> String {
         PreflightReason::UnverifiableIdentity => {
             "start time is zero, so identity cannot be verified".to_owned()
         }
+        PreflightReason::NotActionable => "this finding kind is read-only".to_owned(),
         PreflightReason::Ineligible(reason) => format!("eligibility {reason:?}"),
     }
 }
@@ -260,7 +270,7 @@ mod tests {
         FindingId {
             pid,
             start_time_secs,
-            kind: FindingKind::Cpu,
+            kind: FindingKind::Memory,
         }
     }
 
@@ -373,6 +383,45 @@ mod tests {
         assert_eq!(result.observation_age_ms, Some(NOW_MS - OBSERVED_MS));
         assert_eq!(result.finding, finding(42, 1));
         assert_eq!(result.action, RequestedAction::Close);
+    }
+
+    #[test]
+    fn detached_kind_is_denied_before_eligibility() {
+        let detached = FindingId {
+            kind: FindingKind::Detached,
+            ..finding(42, 1)
+        };
+        let result = assess_at(
+            detached,
+            &[process(42, 1)],
+            vec![provenance(42, 1, Some(501), ParentContext::NoParent, None)],
+            OBSERVED_MS,
+        );
+        assert_eq!(result.conclusion, PreflightConclusion::Denied);
+        assert_eq!(result.reasons, vec![PreflightReason::NotActionable]);
+
+        let zero_start = assess_at(
+            FindingId {
+                kind: FindingKind::Detached,
+                start_time_secs: 0,
+                ..detached
+            },
+            &[process(42, 0)],
+            Vec::new(),
+            OBSERVED_MS,
+        );
+        assert_eq!(
+            zero_start.reasons,
+            vec![PreflightReason::UnverifiableIdentity]
+        );
+    }
+
+    #[test]
+    fn not_actionable_reason_renders_without_a_placeholder() {
+        let rendered = reason_text(&PreflightReason::NotActionable);
+        assert_eq!(rendered, "this finding kind is read-only");
+        assert!(!rendered.contains("TODO"));
+        assert!(!rendered.contains("unknown"));
     }
 
     #[test]
@@ -717,7 +766,7 @@ mod tests {
         let rendered = preview(&result, Some(&process(42, 1)));
         assert_eq!(
             rendered,
-            "process: 42-1-cpu (worker)\n\
+            "process: 42-1-memory (worker)\n\
              owner uid: 501\n\
              action: close\n\
              verdict: allowed for confirmation\n\
@@ -733,7 +782,7 @@ mod tests {
         let result = assess_row(provenance(42, 1, Some(0), ParentContext::NoParent, None));
         assert_eq!(
             preview(&result, Some(&process(42, 1))),
-            "process: 42-1-cpu (worker)\n\
+            "process: 42-1-memory (worker)\n\
              owner uid: 0\n\
              action: close\n\
              verdict: denied\n\
@@ -749,7 +798,7 @@ mod tests {
         let result = assess_with(finding(42, 1), None);
         assert_eq!(
             preview(&result, None),
-            "process: 42-1-cpu (<unknown>)\n\
+            "process: 42-1-memory (<unknown>)\n\
              action: close\n\
              verdict: needs fresh evidence\n\
              reason: no process observation was supplied\n\
@@ -766,7 +815,7 @@ mod tests {
         assert_eq!(result.reasons, vec![PreflightReason::IdentityReused]);
         let mut other = process(42, 2);
         other.name = "sshd".to_string();
-        assert!(preview(&result, Some(&other)).starts_with("process: 42-1-cpu (<unknown>)\n"));
+        assert!(preview(&result, Some(&other)).starts_with("process: 42-1-memory (<unknown>)\n"));
     }
 
     #[test]
@@ -779,7 +828,7 @@ mod tests {
         let rendered = preview(&result, Some(&hostile));
         let expected_name = format!("a?[31m??{}...", "x".repeat(13));
         assert_eq!(expected_name.chars().count(), 24);
-        assert!(rendered.contains(&format!("process: 42-1-cpu ({expected_name})\n")));
+        assert!(rendered.contains(&format!("process: 42-1-memory ({expected_name})\n")));
         assert!(rendered.is_ascii());
         assert!(!rendered.contains('\u{1b}'));
     }
