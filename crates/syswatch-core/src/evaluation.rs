@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::advisory::ReportReason;
+use crate::advisory::{AttachmentGap, ReportReason};
 use crate::detector::DetectorConfig;
 use crate::findings::{AdvisoryFinding, Confidence, FindingKind};
 use crate::history::ProcessHistory;
@@ -50,6 +50,16 @@ pub enum RejectionReason {
     MemoryBelowFloor,
     /// A valid sample exceeds the configured idle CPU ceiling.
     CpuAboveIdleCeiling,
+    /// The scan's attachment verdict was not detached.
+    AttachmentNotDetached,
+    /// Attachment evidence was insufficient; the named gap prevents a verdict.
+    AttachmentUnknown(AttachmentGap),
+    /// Fewer consecutive scans than the configured detached-run minimum.
+    DetachedRunTooShort,
+    /// The detached run spans less than the configured minimum.
+    DetachedSpanTooShort,
+    /// No corroborating signal accompanied the detached run.
+    NoDetachedCorroborator,
     /// Report eligibility suppressed the identity for the named reasons.
     NotReportable(Vec<ReportReason>),
 }

@@ -31,7 +31,11 @@ pub use advisory::{
 pub use alerts::{AlertEvent, AlertPolicy, AlertReason, DEFAULT_ALERT_COOLDOWN_MS};
 pub use collector::Collector;
 pub use config::{ConfigError, MonitoringConfig};
-pub use detector::{DetectorConfig, IdleMemoryCandidate, IdleMemoryDetector};
+pub use detector::{
+    DEFAULT_MIN_CORROBORATING_ANCESTRY_HOPS, DEFAULT_MIN_DETACHED_SCANS,
+    DEFAULT_MIN_DETACHED_SPAN_MS, DEFAULT_SCAN_INTERVAL_MS, DetachedContextDetector,
+    DetectorConfig, IdleMemoryCandidate, IdleMemoryDetector,
+};
 pub use eligibility::{
     Ancestry, AncestryOutcome, EligibilityAssessment, EligibilityReason, EligibilityState,
     MAX_ANCESTRY_DEPTH, SYSTEM_UID_THRESHOLD, TERMINAL_PROGRAMS, TerminalAssociation,
