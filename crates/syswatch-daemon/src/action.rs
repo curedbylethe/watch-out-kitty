@@ -30,12 +30,14 @@ pub fn answer(
         RequestCommand::CloseConfirm => {
             confirm(state, finding, now_ms, max_observation_age_ms, sender)
         }
-        RequestCommand::Status | RequestCommand::Processes | RequestCommand::Suggestions => {
-            Response::error(ProtocolError {
-                code: ErrorCode::UnsupportedCommand,
-                message: "not an action command".into(),
-            })
-        }
+        RequestCommand::Status
+        | RequestCommand::Processes
+        | RequestCommand::Suggestions
+        | RequestCommand::Dismiss
+        | RequestCommand::Explain => Response::error(ProtocolError {
+            code: ErrorCode::UnsupportedCommand,
+            message: "not an action command".into(),
+        }),
     }
 }
 

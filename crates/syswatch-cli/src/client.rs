@@ -70,6 +70,8 @@ pub fn request(
         version: protocol::PROTOCOL_VERSION,
         command,
         finding,
+        pid: None,
+        start_time_secs: None,
     })
     .map_err(|error| ClientError::Encode(format!("cannot encode request: {error}")))?;
     request.push('\n');
@@ -149,6 +151,8 @@ pub fn request(
         | Response::Suggestions { version, .. }
         | Response::ClosePreview { version, .. }
         | Response::CloseResult { version, .. }
+        | Response::DismissResult { version, .. }
+        | Response::Explain { version, .. }
         | Response::Error { version, .. } => *version,
     };
     if version != protocol::PROTOCOL_VERSION {

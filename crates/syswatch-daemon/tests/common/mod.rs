@@ -70,6 +70,8 @@ pub fn request_line(command: RequestCommand) -> String {
             version: PROTOCOL_VERSION,
             command,
             finding: None,
+            pid: None,
+            start_time_secs: None,
         })
         .unwrap()
     )

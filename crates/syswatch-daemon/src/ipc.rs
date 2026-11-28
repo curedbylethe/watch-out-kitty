@@ -287,6 +287,12 @@ where
                         let cached = latest();
                         Response::suggestions(cached.suggestions.as_ref())
                     }
+                    RequestCommand::Dismiss | RequestCommand::Explain => {
+                        Response::error(ProtocolError {
+                            code: ErrorCode::UnsupportedCommand,
+                            message: "command is not available".into(),
+                        })
+                    }
                     RequestCommand::ClosePreview | RequestCommand::CloseConfirm => {
                         match request.finding {
                             Some(finding) => action(request.command, finding),

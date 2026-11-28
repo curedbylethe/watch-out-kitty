@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::advisory::{AttachmentGap, ReportReason};
 use crate::detector::DetectorConfig;
 use crate::findings::{AdvisoryFinding, Confidence, FindingKind};
@@ -30,7 +32,8 @@ pub struct EvaluationView<'a> {
 
 /// Named check that kept a process from becoming a finding.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RejectionReason {
     /// The scan had no history row for this identity.
     NoHistoryRow,
@@ -65,7 +68,8 @@ pub enum RejectionReason {
 }
 
 /// Outcome of one detector for one observed process.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EvaluationOutcome {
     /// A finding was emitted with this confidence.
     Reported { confidence: Confidence },
