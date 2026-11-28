@@ -190,7 +190,7 @@ mod tests {
         FindingId {
             pid: TARGET.0,
             start_time_secs: TARGET.1,
-            kind: FindingKind::Cpu,
+            kind: FindingKind::Memory,
         }
     }
 
@@ -321,7 +321,7 @@ mod tests {
         let finding = FindingId {
             pid: MONITOR.0,
             start_time_secs: MONITOR.1,
-            kind: FindingKind::Cpu,
+            kind: FindingKind::Memory,
         };
         scan.findings = vec![advisory(finding)];
         let mut sender = FakeSender::default();
