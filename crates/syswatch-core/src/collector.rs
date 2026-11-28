@@ -165,11 +165,6 @@ impl Collector {
         &self.session_evidence
     }
 
-    /// Returns session evidence for one process identity from the latest scan.
-    pub fn session_evidence_for(&self, identity: (u32, u64)) -> Option<&SessionEvidence> {
-        self.session_evidence.get(&identity)
-    }
-
     /// Refreshes aggregate metrics and processes in one call.
     ///
     /// CPU warm-up and interval behavior match [`Self::refresh_aggregate`]. The
@@ -472,7 +467,8 @@ mod tests {
         assert_eq!(collector.session_evidence().len(), process_count.min(limit));
         assert!(
             collector
-                .session_evidence_for((pid, start_time_secs))
+                .session_evidence()
+                .get(&(pid, start_time_secs))
                 .is_some()
         );
     }
