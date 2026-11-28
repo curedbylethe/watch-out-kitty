@@ -44,6 +44,18 @@ pub fn request(
     finding: Option<FindingId>,
     timeout: Duration,
 ) -> Result<Response, ClientError> {
+    request_with(path, command, finding, None, None, timeout)
+}
+
+/// Sends one request with the optional explain identity fields.
+pub fn request_with(
+    path: &Path,
+    command: RequestCommand,
+    finding: Option<FindingId>,
+    pid: Option<u32>,
+    start_time_secs: Option<u64>,
+    timeout: Duration,
+) -> Result<Response, ClientError> {
     let mut stream = UnixStream::connect(path).map_err(|error| {
         let message = if error.kind() == io::ErrorKind::NotFound {
             format!(
@@ -70,8 +82,8 @@ pub fn request(
         version: protocol::PROTOCOL_VERSION,
         command,
         finding,
-        pid: None,
-        start_time_secs: None,
+        pid,
+        start_time_secs,
     })
     .map_err(|error| ClientError::Encode(format!("cannot encode request: {error}")))?;
     request.push('\n');
@@ -276,6 +288,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(response, expected);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn request_with_sends_the_explain_identity() {
+        let (socket, listener) = Socket::new();
+        let wire = format!(
+            "{}\n",
+            protocol::encode_line(&Response::error(syswatch_core::protocol::ProtocolError {
+                code: syswatch_core::protocol::ErrorCode::Unavailable,
+                message: "no tick".to_owned(),
+            }))
+            .unwrap()
+        );
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            io::BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(
+                line,
+                "{\"version\":2,\"command\":\"explain\",\"pid\":42,\"start_time_secs\":7}\n"
+            );
+            stream.write_all(wire.as_bytes()).unwrap();
+        });
+        let response = request_with(
+            &socket.0,
+            RequestCommand::Explain,
+            None,
+            Some(42),
+            Some(7),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(matches!(response, Response::Error { .. }));
         server.join().unwrap();
     }
 

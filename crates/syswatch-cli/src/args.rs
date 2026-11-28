@@ -11,6 +11,8 @@ Commands:
   status         Show CPU, memory and process freshness from the running daemon
   top            Show cached processes, ordered by memory or CPU
   suggestions    Show cached advisory findings for review
+  explain        Explain why one observed PID did or did not become a finding
+  dismiss        Dismiss one currently served advisory finding
   inspect        Explain one cached advisory finding
   close          Preview one finding, then request SIGTERM after you type yes
   update         Manage the update notice printed by status
@@ -59,6 +61,25 @@ this command never acts on a process.
 Options:
   -h, --help  Show this help";
 
+pub const EXPLAIN_USAGE: &str = "Usage: wok explain <pid> [--start <secs>]
+
+Explain why one observed PID did or did not become a finding. Evidence only.
+
+Options:
+  --start <secs>  Process start time in seconds, to disambiguate a reused PID
+  -h, --help      Show this help";
+
+pub const DISMISS_USAGE: &str = "Usage: wok dismiss <finding-reference>
+
+Dismiss one currently served advisory finding. The dismissal is in memory
+for this daemon's lifetime only.
+
+Arguments:
+  <finding-reference>  pid-start_time_secs-kind, for example 42-1700000000-memory
+
+Options:
+  -h, --help           Show this help";
+
 pub const CLOSE_USAGE: &str = "Usage: wok close <finding-reference>
 
 Preview one advisory finding, then request one SIGTERM after you type yes.
@@ -103,13 +124,29 @@ Options:
 pub enum Command {
     Status,
     StatusHelp,
-    Top { sort: ProcessSort, limit: usize },
+    Top {
+        sort: ProcessSort,
+        limit: usize,
+    },
     TopHelp,
     Suggestions,
     SuggestionsHelp,
-    Inspect { reference: FindingId },
+    Explain {
+        pid: u32,
+        start_time_secs: Option<u64>,
+    },
+    ExplainHelp,
+    Dismiss {
+        reference: FindingId,
+    },
+    DismissHelp,
+    Inspect {
+        reference: FindingId,
+    },
     InspectHelp,
-    Close { reference: FindingId },
+    Close {
+        reference: FindingId,
+    },
     CloseHelp,
     UpdateDismiss,
     UpdateDismissHelp,
@@ -163,6 +200,8 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comma
         "-V" | "--version" => Err(usage_error("version accepts no arguments")),
         "top" => parse_top(args),
         "suggestions" => parse_suggestions(args),
+        "explain" => parse_explain(args),
+        "dismiss" => parse_dismiss(args),
         "inspect" => parse_inspect(args),
         "close" => parse_close(args),
         "update" => parse_update(args),
@@ -193,6 +232,71 @@ fn parse_update(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Co
             "unrecognized update sub-command: {other}"
         ))),
     }
+}
+
+fn parse_explain(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, String> {
+    let mut args = args.into_iter();
+    let Some(first) = args.next() else {
+        return Err(usage_error("explain requires a pid"));
+    };
+    let first = first.to_string_lossy();
+    if matches!(first.as_ref(), "-h" | "--help") {
+        return match args.next() {
+            None => Ok(Command::ExplainHelp),
+            Some(_) => Err(usage_error("explain help accepts no arguments")),
+        };
+    }
+    if first == "--start" {
+        return Err(usage_error("explain requires a pid before --start"));
+    }
+    let pid =
+        parse_digits::<u32>(&first).ok_or_else(|| usage_error("explain pid must be an integer"))?;
+    let mut start_time_secs = None;
+    while let Some(argument) = args.next() {
+        match argument.to_string_lossy().as_ref() {
+            "--start" if start_time_secs.is_none() => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| usage_error("explain --start requires secs"))?;
+                let value = value.to_string_lossy();
+                start_time_secs = Some(
+                    parse_digits::<u64>(&value)
+                        .ok_or_else(|| usage_error("explain --start must be an integer"))?,
+                );
+            }
+            "--start" => return Err(usage_error("explain accepts --start only once")),
+            "-h" | "--help" => return Err(usage_error("explain help accepts no arguments")),
+            other => {
+                return Err(usage_error(&format!(
+                    "unexpected explain argument: {other}"
+                )));
+            }
+        }
+    }
+    Ok(Command::Explain {
+        pid,
+        start_time_secs,
+    })
+}
+
+fn parse_dismiss(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, String> {
+    let mut args = args.into_iter();
+    let Some(first) = args.next() else {
+        return Err(usage_error("dismiss requires a finding reference"));
+    };
+    let first = first.to_string_lossy();
+    if matches!(first.as_ref(), "-h" | "--help") {
+        return match args.next() {
+            None => Ok(Command::DismissHelp),
+            Some(_) => Err(usage_error("dismiss help accepts no arguments")),
+        };
+    }
+    if args.next().is_some() {
+        return Err(usage_error("dismiss accepts one finding reference"));
+    }
+    parse_reference(&first)
+        .map(|reference| Command::Dismiss { reference })
+        .map_err(|message| usage_error(&message))
 }
 
 fn parse_inspect(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Command, String> {
@@ -235,6 +339,8 @@ fn parse_help(
         "status" => Ok(Command::StatusHelp),
         "top" => Ok(Command::TopHelp),
         "suggestions" => Ok(Command::SuggestionsHelp),
+        "explain" => Ok(Command::ExplainHelp),
+        "dismiss" => Ok(Command::DismissHelp),
         "inspect" => Ok(Command::InspectHelp),
         "close" => Ok(Command::CloseHelp),
         "update" => Ok(Command::UpdateHelp),
@@ -360,16 +466,19 @@ fn parse_top(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comma
 #[cfg(test)]
 mod tests {
     use super::{
-        CLOSE_USAGE, Command, INSPECT_USAGE, STATUS_USAGE, SUGGESTIONS_USAGE, TOP_USAGE,
-        UPDATE_DISMISS_USAGE, UPDATE_USAGE, USAGE, VERSION, VERSION_USAGE, parse,
+        CLOSE_USAGE, Command, DISMISS_USAGE, EXPLAIN_USAGE, INSPECT_USAGE, STATUS_USAGE,
+        SUGGESTIONS_USAGE, TOP_USAGE, UPDATE_DISMISS_USAGE, UPDATE_USAGE, USAGE, VERSION,
+        VERSION_USAGE, parse, usage_error,
     };
     const USAGE_MARKER: &str = "wok:";
     /// Every block a help spelling can print, top-level first.
-    const BLOCKS: [&str; 9] = [
+    const BLOCKS: [&str; 11] = [
         USAGE,
         STATUS_USAGE,
         TOP_USAGE,
         SUGGESTIONS_USAGE,
+        EXPLAIN_USAGE,
+        DISMISS_USAGE,
         INSPECT_USAGE,
         CLOSE_USAGE,
         UPDATE_USAGE,
@@ -440,6 +549,10 @@ mod tests {
             (&["top", "--help"], Command::TopHelp),
             (&["suggestions", "-h"], Command::SuggestionsHelp),
             (&["suggestions", "--help"], Command::SuggestionsHelp),
+            (&["explain", "-h"], Command::ExplainHelp),
+            (&["explain", "--help"], Command::ExplainHelp),
+            (&["dismiss", "-h"], Command::DismissHelp),
+            (&["dismiss", "--help"], Command::DismissHelp),
             (&["inspect", "-h"], Command::InspectHelp),
             (&["inspect", "--help"], Command::InspectHelp),
             (&["close", "-h"], Command::CloseHelp),
@@ -457,11 +570,13 @@ mod tests {
 
     #[test]
     fn every_block_documents_its_flags() {
-        let blocks: [(&str, &[&str]); 9] = [
+        let blocks: [(&str, &[&str]); 11] = [
             (USAGE, &["-h, --help", "-V, --version"]),
             (STATUS_USAGE, &["-h, --help"]),
             (TOP_USAGE, &["--sort memory|cpu", "--limit N", "-h, --help"]),
             (SUGGESTIONS_USAGE, &["-h, --help"]),
+            (EXPLAIN_USAGE, &["--start <secs>", "-h, --help"]),
+            (DISMISS_USAGE, &["-h, --help"]),
             (INSPECT_USAGE, &["-h, --help"]),
             (CLOSE_USAGE, &["-h, --help"]),
             (UPDATE_USAGE, &["-h, --help"]),
@@ -477,7 +592,7 @@ mod tests {
 
     #[test]
     fn reference_commands_document_their_argument() {
-        for block in [INSPECT_USAGE, CLOSE_USAGE] {
+        for block in [DISMISS_USAGE, INSPECT_USAGE, CLOSE_USAGE] {
             assert!(
                 section(block, "Arguments:")
                     .iter()
@@ -490,6 +605,7 @@ mod tests {
             STATUS_USAGE,
             TOP_USAGE,
             SUGGESTIONS_USAGE,
+            EXPLAIN_USAGE,
             UPDATE_USAGE,
             UPDATE_DISMISS_USAGE,
             VERSION_USAGE,
@@ -632,6 +748,8 @@ mod tests {
             ("status", Command::StatusHelp),
             ("top", Command::TopHelp),
             ("suggestions", Command::SuggestionsHelp),
+            ("explain", Command::ExplainHelp),
+            ("dismiss", Command::DismissHelp),
             ("inspect", Command::InspectHelp),
             ("close", Command::CloseHelp),
             ("update", Command::UpdateHelp),
@@ -648,6 +766,8 @@ mod tests {
             &["status", "help"][..],
             &["top", "help"],
             &["suggestions", "help"],
+            &["explain", "help"],
+            &["dismiss", "help"],
             &["inspect", "help"],
             &["close", "help"],
             &["version", "help"],
@@ -735,6 +855,101 @@ mod tests {
             let error = parse(args(values)).unwrap_err();
             assert!(error.contains("suggestions accepts no arguments"));
             assert!(error.contains(USAGE), "usage missing from {error}");
+        }
+    }
+
+    #[test]
+    fn explain_parses_a_pid_with_an_optional_start() {
+        assert_eq!(
+            parse(args(&["explain", "42"])),
+            Ok(Command::Explain {
+                pid: 42,
+                start_time_secs: None
+            })
+        );
+        assert_eq!(
+            parse(args(&["explain", "042", "--start", "1700000000"])),
+            Ok(Command::Explain {
+                pid: 42,
+                start_time_secs: Some(1_700_000_000)
+            })
+        );
+        assert_eq!(
+            parse(args(&["explain", "--start", "7", "42"])),
+            Err(usage_error("explain requires a pid before --start"))
+        );
+    }
+
+    #[test]
+    fn explain_rejects_references_and_bad_options() {
+        for values in [
+            &["explain"][..],
+            &["explain", "42-5-memory"],
+            &["explain", "x"],
+            &["explain", "+42"],
+            &["explain", "42", "--start"],
+            &["explain", "42", "--start", "x"],
+            &["explain", "42", "--start", "7", "--start", "8"],
+            &["explain", "42", "extra"],
+            &["explain", "42", "--help"],
+            &["explain", "--help", "42"],
+        ] {
+            let error = parse(args(values)).unwrap_err();
+            assert!(error.contains(USAGE_MARKER), "{values:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn explain_help_documents_its_flag() {
+        for spelling in ["-h", "--help"] {
+            assert_eq!(
+                parse(args(&["explain", spelling])),
+                Ok(Command::ExplainHelp)
+            );
+        }
+        assert!(
+            section(EXPLAIN_USAGE, "Options:")
+                .iter()
+                .any(|row| row.contains("--start <secs>"))
+        );
+        assert!(!EXPLAIN_USAGE.contains("Arguments:"));
+    }
+
+    #[test]
+    fn dismiss_accepts_every_reference_and_rejects_a_bare_pid() {
+        for kind in [FindingKind::Cpu, FindingKind::Memory] {
+            let id = FindingId {
+                pid: 42,
+                start_time_secs: 1,
+                kind,
+            };
+            assert_eq!(
+                parse(args(&["dismiss", &id.reference()])),
+                Ok(Command::Dismiss { reference: id })
+            );
+        }
+        let error = parse(args(&["dismiss", "42"])).unwrap_err();
+        assert!(error.contains("invalid finding reference"), "{error}");
+        assert!(error.contains(USAGE_MARKER), "{error}");
+    }
+
+    #[test]
+    fn dismiss_requires_one_reference_and_answers_help() {
+        let error = parse(args(&["dismiss"])).unwrap_err();
+        assert!(
+            error.contains("dismiss requires a finding reference"),
+            "{error}"
+        );
+        let error = parse(args(&["dismiss", "42-1-memory", "43-1-memory"])).unwrap_err();
+        assert!(
+            error.contains("dismiss accepts one finding reference"),
+            "{error}"
+        );
+        for spelling in ["-h", "--help"] {
+            assert_eq!(
+                parse(args(&["dismiss", spelling])),
+                Ok(Command::DismissHelp)
+            );
         }
     }
 
@@ -957,6 +1172,18 @@ mod tests {
     #[test]
     fn usage_lists_inspect() {
         assert!(USAGE.lines().any(|line| line.contains("inspect")));
+    }
+
+    #[test]
+    fn usage_lists_explain_and_dismiss() {
+        for command in ["explain", "dismiss"] {
+            assert!(
+                section(USAGE, "Commands:")
+                    .iter()
+                    .any(|row| row.split_whitespace().next() == Some(command)),
+                "{USAGE}"
+            );
+        }
     }
 
     #[test]
