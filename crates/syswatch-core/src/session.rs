@@ -2,16 +2,18 @@
 //!
 //! The evidence map is daemon-local, like provenance. It is rebuilt on every
 //! process refresh, never serialized, never logged, and never sent over the
-//! socket. One file read or one `proc_pidinfo` call is made per scanned
-//! process, and no subprocess is spawned.
+//! socket. One file read or one `sysctl` call is made per scanned process, and
+//! no subprocess is spawned.
 //!
 //! Platform fields:
 //! - Linux: `/proc/<pid>/stat` process group (field 5), session (6),
 //!   controlling terminal `tty_nr` (7), and terminal process group `tpgid`
 //!   (8).
-//! - macOS: `proc_pidinfo(pid, PROC_PIDTBSDINFO, ...)` provides `pbi_pgid`,
-//!   `e_tdev` (controlling terminal device), and `e_tpgid` (terminal process
-//!   group). macOS exposes no session id here.
+//! - macOS: `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID)` returns the process
+//!   group, `e_tdev` (controlling terminal device), and `e_tpgid` (terminal
+//!   process group) of `struct kinfo_proc`. macOS exposes no session id here.
+//!   `proc_pidinfo(PROC_PIDTBSDINFO)` cannot be used instead: it refuses
+//!   processes owned by another user, so every root ancestor would be unknown.
 //!
 //! `None` means denied, malformed, or unavailable; the platform APIs do not
 //! distinguish those cases, so this module does not invent a reason. A
@@ -136,62 +138,45 @@ fn platform_read(pid: u32) -> Option<RawSession> {
 
 #[cfg(target_os = "macos")]
 #[repr(C)]
-struct ProcBsdInfo {
-    pbi_flags: u32,
-    pbi_status: u32,
-    pbi_xstatus: u32,
-    pbi_pid: u32,
-    pbi_ppid: u32,
-    pbi_uid: u32,
-    pbi_gid: u32,
-    pbi_ruid: u32,
-    pbi_rgid: u32,
-    pbi_svuid: u32,
-    pbi_svgid: u32,
-    rfu_1: u32,
-    pbi_comm: [u8; 16],
-    pbi_name: [u8; 32],
-    pbi_nfiles: u32,
-    pbi_pgid: u32,
-    pbi_pjobc: u32,
-    e_tdev: u32,
-    e_tpgid: u32,
-    pbi_nice: i32,
-    pbi_start_tvsec: u64,
-    pbi_start_tvusec: u64,
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn proc_pidinfo(
-        pid: i32,
-        flavor: i32,
-        arg: u64,
-        buffer: *mut std::ffi::c_void,
-        buffersize: i32,
-    ) -> i32;
+struct KinfoProc {
+    // Everything before the process group stays opaque; mirroring the whole
+    // `struct kinfo_proc` would add fields this module never reads.
+    before_pgid: [u8; 564],
+    e_pgid: i32,
+    e_jobc: i16,
+    _align: i16,
+    e_tdev: i32,
+    e_tpgid: i32,
+    after_tpgid: [u8; 68],
 }
 
 #[cfg(target_os = "macos")]
 fn platform_read(pid: u32) -> Option<RawSession> {
-    const PROC_PIDTBSDINFO: i32 = 3;
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        pid as libc::c_int,
+    ];
     // Every field is an integer or a byte array, so zeroed is a valid value.
-    let mut info: ProcBsdInfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<ProcBsdInfo>() as i32;
-    let written = unsafe {
-        proc_pidinfo(
-            pid as i32,
-            PROC_PIDTBSDINFO,
-            0,
+    let mut info: KinfoProc = unsafe { std::mem::zeroed() };
+    let expected = std::mem::size_of::<KinfoProc>();
+    let mut size = expected;
+    let status = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
             std::ptr::from_mut(&mut info).cast(),
-            size,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
         )
     };
-    (written == size).then_some(RawSession {
-        pgrp: Some(info.pbi_pgid as i64),
+    (status == 0 && size == expected).then_some(RawSession {
+        pgrp: Some(info.e_pgid as i64),
         session: None,
-        tty: Some(info.e_tdev as i32 as i64),
-        tpgid: Some(info.e_tpgid as i32 as i64),
+        tty: Some(info.e_tdev as i64),
+        tpgid: Some(info.e_tpgid as i64),
     })
 }
 
@@ -290,7 +275,16 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn bsd_info_layout_matches_the_sdk() {
-        assert_eq!(std::mem::size_of::<super::ProcBsdInfo>(), 136);
+    fn kinfo_proc_layout_matches_the_sdk() {
+        assert_eq!(std::mem::size_of::<super::KinfoProc>(), 648);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kinfo_proc_reads_a_root_process_without_extra_privilege() {
+        // pid 1 belongs to root. `proc_pidinfo` refused it with EPERM, which
+        // left every root ancestor's terminal unknown.
+        let map = collect_session_evidence([(1, 0)], 1);
+        assert_eq!(map[&(1, 0)].terminal(), TerminalEvidence::Absent);
     }
 }
