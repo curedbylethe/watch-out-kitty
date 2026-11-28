@@ -1100,14 +1100,13 @@ mod tests {
         detached.id.kind = FindingKind::Detached;
         detached.evidence.detachment = Some(DetachmentEvidence {
             run_scans: 12,
-            detached_scans: 12,
             corroborator: DetachmentCorroborator::Cpu,
         });
         let response = Response::suggestions(Some(&suggestions(vec![detached])));
         let json = encode_line(&response).unwrap();
         assert_eq!(
             json,
-            r#"{"kind":"suggestions","version":2,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"detached"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200},"detachment":{"run_scans":12,"detached_scans":12,"corroborator":"cpu"}}}]}"#
+            r#"{"kind":"suggestions","version":2,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"detached"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200},"detachment":{"run_scans":12,"corroborator":"cpu"}}}]}"#
         );
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);
     }

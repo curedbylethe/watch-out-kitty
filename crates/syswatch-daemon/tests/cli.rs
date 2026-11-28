@@ -491,7 +491,6 @@ fn explain_and_dismiss_work_against_a_live_daemon() {
             memory: None,
             detachment: Some(DetachmentEvidence {
                 run_scans: 12,
-                detached_scans: 12,
                 corroborator: DetachmentCorroborator::Cpu,
             }),
         },

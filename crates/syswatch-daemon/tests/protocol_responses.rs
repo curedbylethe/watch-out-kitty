@@ -185,7 +185,6 @@ fn detached_finding(pid: u32, start_time_secs: u64) -> AdvisoryFinding {
             memory: None,
             detachment: Some(DetachmentEvidence {
                 run_scans: 12,
-                detached_scans: 12,
                 corroborator: DetachmentCorroborator::Cpu,
             }),
         },
@@ -342,7 +341,7 @@ fn detached_finding_is_served_and_cannot_authorize_a_signal() {
         "{suggestions}"
     );
     assert!(
-        suggestions.contains("\"detached_scans\":12"),
+        suggestions.contains("\"run_scans\":12"),
         "{suggestions}"
     );
 
