@@ -439,6 +439,45 @@ mod tests {
     }
 
     #[test]
+    fn session_evidence_is_empty_before_the_first_process_refresh() {
+        let collector = Collector::new().unwrap();
+        assert!(collector.session_evidence().is_empty());
+    }
+
+    #[test]
+    fn aggregate_refresh_does_not_change_session_evidence() {
+        let mut collector = Collector::new().unwrap();
+        collector.refresh_processes();
+        let evidence = collector.session_evidence().clone();
+
+        collector.refresh_aggregate();
+
+        assert_eq!(collector.session_evidence(), &evidence);
+    }
+
+    #[test]
+    fn live_scan_collects_session_evidence_for_every_process() {
+        let mut collector = Collector::new().unwrap();
+        let pid = std::process::id();
+        let (process_count, start_time_secs) = {
+            let processes = collector.refresh_processes();
+            let start_time_secs = processes
+                .iter()
+                .find(|process| process.pid == pid)
+                .map(|process| process.start_time_secs)
+                .unwrap();
+            (processes.len(), start_time_secs)
+        };
+        let limit = crate::HistoryLimits::default().max_processes;
+        assert_eq!(collector.session_evidence().len(), process_count.min(limit));
+        assert!(
+            collector
+                .session_evidence_for((pid, start_time_secs))
+                .is_some()
+        );
+    }
+
+    #[test]
     fn cpu_refresh_is_due_without_a_previous_sample() {
         assert!(cpu_refresh_due(None, Instant::now()));
     }
