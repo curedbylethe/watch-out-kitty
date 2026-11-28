@@ -1,11 +1,16 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use syswatch_core::advisory::ReportState;
+use syswatch_core::evaluation::{EvaluationOutcome, RejectionReason};
+use syswatch_core::explain::{
+    DetectorEvaluation, Disposition, Explanation, ExplanationQuery, ReportVerdict, Resolution,
+};
 use syswatch_core::provenance::ProcessProvenance;
 use syswatch_core::update::{self, Version};
 use syswatch_core::{
-    AdvisoryFinding, AggregateSnapshot, AlertEvent, AlertPolicy, FindingId, ProcessSnapshot,
-    SuggestionsSnapshot, SystemSnapshot, UpdateNotice,
+    AdvisoryFinding, AggregateSnapshot, AlertEvent, AlertPolicy, EvaluationRecord, FindingId,
+    HistoryLimits, ProcessSnapshot, SuggestionsSnapshot, SystemSnapshot, UpdateNotice,
 };
 
 use crate::{dismissal::DismissedFindings, sampler::ProcessScan};
@@ -30,6 +35,7 @@ pub struct ActionState<'a> {
 pub struct LatestSnapshot {
     aggregate: Option<AggregateSnapshot>,
     processes: Option<ProcessScan>,
+    evaluations: Vec<EvaluationRecord>,
     dismissed: DismissedFindings,
     alerts: AlertPolicy,
     alert_events: Vec<AlertEvent>,
@@ -43,6 +49,12 @@ impl LatestSnapshot {
         self.aggregate = Some(aggregate);
     }
     pub fn set_processes(&mut self, processes: ProcessScan) {
+        self.evaluations = processes
+            .evaluations
+            .iter()
+            .take(HistoryLimits::default().max_processes)
+            .cloned()
+            .collect();
         self.refresh_dismissal();
         self.dismissed
             .retain_observed(processes.processes.iter().map(|process| process.identity()));
@@ -60,6 +72,124 @@ impl LatestSnapshot {
 
     pub fn dismiss(&mut self, id: FindingId) {
         self.dismissed.dismiss(id);
+    }
+
+    /// Whether this exact identity is in the served suggestions view.
+    pub fn served(&self, id: &FindingId) -> bool {
+        self.processes
+            .as_ref()
+            .and_then(|scan| scan.suggestions.as_ref())
+            .is_some_and(|suggestions| {
+                suggestions
+                    .findings
+                    .iter()
+                    .any(|finding| &finding.id == id && !self.dismissed.is_dismissed(&finding.id))
+            })
+    }
+
+    /// Builds an explanation from the cached tick only. No sampling, no
+    /// re-evaluation and no eligibility assessment happens on the request path.
+    /// Returns `None` until a process tick has completed.
+    pub fn explanation(&self, pid: u32, start_time_secs: Option<u64>) -> Option<Explanation> {
+        let scan = self.processes.as_ref()?;
+        let candidates: Vec<u64> = scan
+            .processes
+            .iter()
+            .filter(|process| process.pid == pid)
+            .map(|process| process.start_time_secs)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let resolution = if candidates.is_empty() {
+            Resolution::NotObserved
+        } else if let Some(start) = start_time_secs {
+            if candidates.contains(&start) {
+                Resolution::Resolved {
+                    pid,
+                    start_time_secs: start,
+                }
+            } else {
+                Resolution::StartTimeMismatch
+            }
+        } else if let [start] = candidates.as_slice() {
+            Resolution::Resolved {
+                pid,
+                start_time_secs: *start,
+            }
+        } else {
+            Resolution::Ambiguous {
+                candidates: candidates.clone(),
+            }
+        };
+
+        let mut state = ReportState::Reportable;
+        let mut reasons = Vec::new();
+        let mut evaluations = Vec::new();
+        if let Resolution::Resolved {
+            start_time_secs: start,
+            ..
+        } = &resolution
+        {
+            let identity = (pid, *start);
+            for record in self
+                .evaluations
+                .iter()
+                .filter(|record| record.identity == identity)
+            {
+                if let EvaluationOutcome::Rejected(RejectionReason::NotReportable(found)) =
+                    &record.outcome
+                {
+                    state = ReportState::Suppressed;
+                    for reason in found {
+                        if !reasons.contains(reason) {
+                            reasons.push(*reason);
+                        }
+                    }
+                }
+                evaluations.push(DetectorEvaluation {
+                    kind: record.kind,
+                    outcome: record.outcome.clone(),
+                });
+            }
+            evaluations.sort_by_key(|entry| entry.kind);
+        }
+        let disposition = match &resolution {
+            Resolution::Resolved {
+                start_time_secs: start,
+                ..
+            } => {
+                let reported = scan.suggestions.as_ref().and_then(|suggestions| {
+                    suggestions
+                        .findings
+                        .iter()
+                        .find(|finding| {
+                            finding.id.pid == pid && finding.id.start_time_secs == *start
+                        })
+                        .map(|finding| finding.id)
+                });
+                match reported {
+                    Some(id) if self.dismissed.is_dismissed(&id) => Disposition::Dismissed {
+                        reference: id.reference(),
+                    },
+                    Some(id) => Disposition::Served {
+                        reference: id.reference(),
+                    },
+                    None => Disposition::NotReported,
+                }
+            }
+            _ => Disposition::NotReported,
+        };
+
+        Some(Explanation {
+            query: ExplanationQuery {
+                pid,
+                start_time_secs,
+            },
+            resolution,
+            report: ReportVerdict { state, reasons },
+            evaluations,
+            disposition,
+        })
     }
 
     /// Path of the durable dismissal state file. `None` disables dismissal.
@@ -147,10 +277,11 @@ fn is_dismissed(dismissed: Option<Version>, notice: &UpdateNotice) -> bool {
 mod tests {
     use super::{Cached, LatestSnapshot};
     use crate::sampler::ProcessScan;
+    use syswatch_core::explain::{Disposition, Resolution};
     use syswatch_core::{
         AdvisoryFinding, AggregateSnapshot, AlertReason, Confidence, DEFAULT_ALERT_COOLDOWN_MS,
-        FindingEvidence, FindingId, FindingKind, MemorySnapshot, ProcessSnapshot,
-        SuggestionsSnapshot, UpdateNotice,
+        EvaluationOutcome, EvaluationRecord, FindingEvidence, FindingId, FindingKind,
+        HistoryLimits, MemorySnapshot, ProcessSnapshot, SuggestionsSnapshot, UpdateNotice,
     };
 
     const T: u64 = 1_700_000_000_000;
@@ -193,6 +324,7 @@ mod tests {
             provenance: Default::default(),
             session_evidence: Default::default(),
             monitor: None,
+            evaluations: Vec::new(),
         });
         let cached = latest.cached();
         assert!(cached.snapshot.is_some());
@@ -210,6 +342,7 @@ mod tests {
             provenance: Default::default(),
             session_evidence: Default::default(),
             monitor: None,
+            evaluations: Vec::new(),
         });
         let snapshot = latest.snapshot().unwrap();
         assert_eq!(snapshot.timestamp_ms, 10);
@@ -267,6 +400,7 @@ mod tests {
             provenance: Default::default(),
             session_evidence: Default::default(),
             monitor: None,
+            evaluations: Vec::new(),
         }
     }
 
@@ -279,6 +413,135 @@ mod tests {
             .iter()
             .map(|finding| (finding.id.pid, finding.id.start_time_secs))
             .collect()
+    }
+
+    fn scan_with_evaluations(
+        processes: Vec<ProcessSnapshot>,
+        findings: Vec<AdvisoryFinding>,
+        evaluations: Vec<EvaluationRecord>,
+    ) -> ProcessScan {
+        let mut scan = scan(processes, findings);
+        scan.evaluations = evaluations;
+        scan
+    }
+
+    fn reported_record(id: FindingId) -> EvaluationRecord {
+        EvaluationRecord {
+            identity: id.identity(),
+            kind: id.kind,
+            observed_at_ms: Some(20),
+            outcome: EvaluationOutcome::Reported {
+                confidence: Confidence::High,
+            },
+        }
+    }
+
+    #[test]
+    fn cached_evaluation_records_are_bounded_by_the_process_limit() {
+        let limit = HistoryLimits::default().max_processes;
+        let records = (0..(limit + 8) as u32)
+            .map(|pid| EvaluationRecord {
+                identity: (pid, 1),
+                kind: FindingKind::Cpu,
+                observed_at_ms: Some(20),
+                outcome: EvaluationOutcome::Rejected(syswatch_core::RejectionReason::NoHistoryRow),
+            })
+            .collect();
+        let mut latest = LatestSnapshot::default();
+        latest.set_processes(scan_with_evaluations(vec![], vec![], records));
+        assert_eq!(latest.evaluations.len(), limit);
+    }
+
+    #[test]
+    fn explanation_is_unavailable_before_the_first_process_tick() {
+        assert!(LatestSnapshot::default().explanation(42, None).is_none());
+    }
+
+    #[test]
+    fn explanation_resolves_and_serves_a_reported_identity() {
+        let id = finding(42, 1).id;
+        let mut latest = LatestSnapshot::default();
+        latest.set_processes(scan_with_evaluations(
+            vec![process(42, 1)],
+            vec![finding(42, 1)],
+            vec![reported_record(id)],
+        ));
+        let explanation = latest.explanation(42, None).unwrap();
+        assert_eq!(
+            explanation.resolution,
+            Resolution::Resolved {
+                pid: 42,
+                start_time_secs: 1
+            }
+        );
+        assert_eq!(explanation.evaluations.len(), 1);
+        assert_eq!(explanation.evaluations[0].kind, FindingKind::Cpu);
+        assert_eq!(
+            explanation.evaluations[0].outcome,
+            reported_record(id).outcome
+        );
+        assert_eq!(
+            explanation.disposition,
+            Disposition::Served {
+                reference: id.reference()
+            }
+        );
+        assert!(latest.served(&id));
+    }
+
+    #[test]
+    fn dismissed_identity_explains_as_dismissed_and_stays_actionable() {
+        let id = finding(42, 1).id;
+        let mut latest = LatestSnapshot::default();
+        latest.set_processes(scan_with_evaluations(
+            vec![process(42, 1)],
+            vec![finding(42, 1)],
+            vec![reported_record(id)],
+        ));
+        latest.dismiss(id);
+        let explanation = latest.explanation(42, Some(1)).unwrap();
+        assert_eq!(
+            explanation.disposition,
+            Disposition::Dismissed {
+                reference: id.reference()
+            }
+        );
+        assert!(!latest.served(&id));
+        assert_eq!(latest.action_state().unwrap().findings.len(), 1);
+    }
+
+    #[test]
+    fn unobserved_pid_explains_as_not_observed_without_evaluations() {
+        let mut latest = LatestSnapshot::default();
+        latest.set_processes(scan_with_evaluations(
+            vec![process(42, 1)],
+            vec![],
+            vec![reported_record(finding(42, 1).id)],
+        ));
+        let explanation = latest.explanation(99, None).unwrap();
+        assert_eq!(explanation.resolution, Resolution::NotObserved);
+        assert!(explanation.evaluations.is_empty());
+        assert_eq!(explanation.disposition, Disposition::NotReported);
+    }
+
+    #[test]
+    fn start_time_mismatch_is_not_confused_with_pid_reuse() {
+        let mut latest = LatestSnapshot::default();
+        latest.set_processes(scan_with_evaluations(
+            vec![process(42, 1), process(42, 2)],
+            vec![],
+            vec![],
+        ));
+        assert_eq!(
+            latest.explanation(42, Some(3)).unwrap().resolution,
+            Resolution::StartTimeMismatch
+        );
+        assert_eq!(
+            latest.explanation(42, None).unwrap().resolution,
+            Resolution::Ambiguous {
+                candidates: vec![1, 2]
+            }
+        );
     }
 
     #[test]
@@ -340,6 +603,7 @@ mod tests {
             provenance: Default::default(),
             session_evidence: Default::default(),
             monitor: None,
+            evaluations: Vec::new(),
         });
         latest.dismiss(finding(42, 1).id);
         assert!(latest.cached().suggestions.is_none());
@@ -531,6 +795,7 @@ mod tests {
             provenance: Default::default(),
             session_evidence: Default::default(),
             monitor: None,
+            evaluations: Vec::new(),
         });
         assert_eq!(latest.alert_events(), before.as_slice());
         latest.set_processes(scan_at(
@@ -552,6 +817,7 @@ mod tests {
             provenance: Default::default(),
             session_evidence: Default::default(),
             monitor: None,
+            evaluations: Vec::new(),
         });
         assert!(latest.action_state().is_none());
         latest.set_processes(scan(vec![process(42, 1)], vec![finding(42, 1)]));

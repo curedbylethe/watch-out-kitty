@@ -14,9 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use syswatch_core::FindingId;
 use syswatch_core::protocol::{
-    ErrorCode, MAX_REQUEST_BYTES, ProtocolError, RequestCommand, Response, decode_request,
+    ErrorCode, MAX_REQUEST_BYTES, ProtocolError, Request, RequestCommand, Response, decode_request,
     encode_line,
 };
 
@@ -61,7 +60,7 @@ impl ServerHandle {
 pub fn start<F, A>(path: PathBuf, latest: F, action: A) -> io::Result<ServerHandle>
 where
     F: Fn() -> Cached + Send + Sync + 'static,
-    A: Fn(RequestCommand, FindingId) -> Response + Send + Sync + 'static,
+    A: Fn(&Request) -> Response + Send + Sync + 'static,
 {
     if !path.is_absolute() || path.parent().is_none() {
         return Err(io::Error::new(
@@ -181,7 +180,7 @@ fn accept_loop<F, A>(
     action: Arc<A>,
 ) where
     F: Fn() -> Cached + Send + Sync + 'static,
-    A: Fn(RequestCommand, FindingId) -> Response + Send + Sync + 'static,
+    A: Fn(&Request) -> Response + Send + Sync + 'static,
 {
     let mut handlers: Vec<JoinHandle<()>> = Vec::new();
     while !shutdown.load(Ordering::SeqCst) {
@@ -240,7 +239,7 @@ impl Read for DeadlineReader<'_> {
 fn handle_client<F, A>(mut stream: UnixStream, latest: &F, action: &A)
 where
     F: Fn() -> Cached,
-    A: Fn(RequestCommand, FindingId) -> Response,
+    A: Fn(&Request) -> Response,
 {
     if stream.set_nonblocking(false).is_err()
         || stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err()
@@ -287,22 +286,10 @@ where
                         let cached = latest();
                         Response::suggestions(cached.suggestions.as_ref())
                     }
-                    RequestCommand::Dismiss | RequestCommand::Explain => {
-                        Response::error(ProtocolError {
-                            code: ErrorCode::UnsupportedCommand,
-                            message: "command is not available".into(),
-                        })
-                    }
-                    RequestCommand::ClosePreview | RequestCommand::CloseConfirm => {
-                        match request.finding {
-                            Some(finding) => action(request.command, finding),
-                            // decode_request rejects this pairing; kept as a typed reply.
-                            None => Response::error(ProtocolError {
-                                code: ErrorCode::MalformedRequest,
-                                message: "close requests require a finding object".into(),
-                            }),
-                        }
-                    }
+                    RequestCommand::ClosePreview
+                    | RequestCommand::CloseConfirm
+                    | RequestCommand::Dismiss
+                    | RequestCommand::Explain => action(&request),
                 },
                 Err(error) => Response::error(error),
             }
@@ -338,7 +325,7 @@ mod tests {
     };
     use syswatch_core::{MemorySnapshot, ProcessSnapshot, SuggestionsSnapshot, SystemSnapshot};
 
-    fn no_action(_: RequestCommand, _: FindingId) -> Response {
+    fn no_action(_: &Request) -> Response {
         Response::error(ProtocolError {
             code: ErrorCode::UnsupportedCommand,
             message: "no action in this test".into(),

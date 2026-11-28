@@ -1,7 +1,9 @@
 //! History-only candidates are not findings or eligibility decisions.
 //! They do not establish that a process is idle, abandoned, or safe to terminate.
 //! A zero start time is unverifiable, so it is never a candidate. This is advisory
-//! only; ordinary telemetry still displays such a process.
+//! only; ordinary telemetry still displays such a process. The detached verdict
+//! is evaluated from the current scan's evidence across the observation window,
+//! not retained per scan, so `detached_scans` equals the length of that run.
 
 use std::collections::{BTreeMap, BTreeSet};
 
