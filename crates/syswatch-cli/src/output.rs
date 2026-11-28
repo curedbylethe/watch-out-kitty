@@ -597,6 +597,7 @@ mod tests {
                 span_ms: 0,
                 cpu: None,
                 memory: None,
+                detachment: None,
             },
         }
     }
@@ -652,6 +653,7 @@ mod tests {
                 latest_bytes: 512 * 1024 * 1024,
                 max_bytes: 600 * 1024 * 1024,
             }),
+            detachment: None,
         };
         let rendered = render_inspect(
             &suggestions(vec![found]),

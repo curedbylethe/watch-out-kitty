@@ -40,8 +40,8 @@ pub use evaluation::{
     Detector, EvaluationOutcome, EvaluationRecord, EvaluationView, RejectionReason,
 };
 pub use findings::{
-    AdvisoryFinding, Confidence, CpuActivity, FindingEvidence, FindingId, FindingKind,
-    MemoryActivity, SuggestionsSnapshot,
+    AdvisoryFinding, Confidence, CpuActivity, DetachmentCorroborator, DetachmentEvidence,
+    FindingEvidence, FindingId, FindingKind, MemoryActivity, SuggestionsSnapshot,
 };
 pub use history::{HistoryLimits, ProcessHistory, ProcessObservation, ProcessRecord};
 pub use preflight::{

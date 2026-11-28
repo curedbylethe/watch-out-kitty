@@ -242,6 +242,7 @@ mod tests {
                 span_ms: 120_000,
                 cpu: None,
                 memory: None,
+                detachment: None,
             },
         }
     }

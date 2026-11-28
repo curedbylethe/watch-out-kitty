@@ -426,6 +426,7 @@ mod tests {
                     latest_bytes: 100,
                     max_bytes: 200,
                 }),
+                detachment: None,
             },
         }
     }

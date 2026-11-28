@@ -16,6 +16,32 @@ pub struct FindingEvidence {
     pub cpu: Option<CpuActivity>,
     /// Aggregate memory activity, when at least one observation is retained.
     pub memory: Option<MemoryActivity>,
+    /// Detachment evidence, only for a `Detached` finding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detachment: Option<DetachmentEvidence>,
+}
+
+/// Evidence of a sustained detached context.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DetachmentEvidence {
+    /// Number of consecutive scans in the qualifying run.
+    pub run_scans: usize,
+    /// Number of scans in the run with detached attachment evidence.
+    pub detached_scans: usize,
+    /// Signal that corroborated the run beyond detachment itself.
+    pub corroborator: DetachmentCorroborator,
+}
+
+/// Corroborating signal for a detached-context finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetachmentCorroborator {
+    /// Sampled CPU exceeded the configured idle ceiling.
+    Cpu,
+    /// Sampled memory reached the configured idle floor.
+    Memory,
+    /// A validated ancestry chain reached a root without a controlling terminal.
+    AncestryChain,
 }
 
 /// Aggregate CPU activity from valid retained samples.
@@ -88,6 +114,7 @@ impl FindingEvidence {
             span_ms,
             cpu,
             memory,
+            detachment: None,
         }
     }
 }
@@ -103,6 +130,21 @@ pub enum FindingKind {
     Cpu,
     /// Memory activity finding.
     Memory,
+    /// Sustained, corroborated detached-context finding.
+    Detached,
+}
+
+impl FindingKind {
+    /// Whether this kind may ever be offered a process action.
+    ///
+    /// Only a memory finding has a documented close path. All other kinds are
+    /// read-only advice.
+    // shortcut: preflight enforcement lands in the next change; kept callable
+    // here so the predicate ships with its kind.
+    #[allow(dead_code)]
+    pub(crate) fn action_eligible(self) -> bool {
+        matches!(self, Self::Memory)
+    }
 }
 
 /// Stable identity for one finding about one process and kind.
@@ -137,6 +179,7 @@ impl std::fmt::Display for FindingKind {
         f.write_str(match self {
             Self::Cpu => "cpu",
             Self::Memory => "memory",
+            Self::Detached => "detached",
         })
     }
 }
@@ -254,6 +297,7 @@ mod tests {
                 span_ms: 0,
                 cpu: None,
                 memory: None,
+                detachment: None,
             },
         }
     }
@@ -328,6 +372,53 @@ mod tests {
     }
 
     #[test]
+    fn memory_finding_json_is_unchanged_by_detachment_evidence() {
+        let finding = finding(42, 1_700_000_000, FindingKind::Memory, 1_700_000_000_123);
+
+        assert_eq!(
+            serde_json::to_string(&finding).unwrap(),
+            r#"{"id":{"pid":42,"start_time_secs":1700000000,"kind":"memory"},"confidence":"medium","observed_at_ms":1700000000123,"explanation":"pid 42 (worker) used CPU continuously over the retained window","evidence":{"sample_count":0,"span_ms":0,"cpu":null,"memory":null}}"#
+        );
+    }
+
+    #[test]
+    fn detachment_evidence_round_trips_and_is_omitted_when_absent() {
+        use super::{DetachmentCorroborator, DetachmentEvidence};
+
+        let mut with_detachment = finding(42, 1_700_000_000, FindingKind::Detached, 300_001);
+        with_detachment.evidence.detachment = Some(DetachmentEvidence {
+            run_scans: 61,
+            detached_scans: 61,
+            corroborator: DetachmentCorroborator::AncestryChain,
+        });
+        let serialized = serde_json::to_string(&with_detachment).unwrap();
+        assert!(serialized.contains(
+            r#""detachment":{"run_scans":61,"detached_scans":61,"corroborator":"ancestry_chain"}"#
+        ));
+        assert_eq!(
+            serde_json::from_str::<AdvisoryFinding>(&serialized).unwrap(),
+            with_detachment
+        );
+
+        let without = serde_json::to_string(&finding(42, 1, FindingKind::Memory, 1)).unwrap();
+        assert!(!without.contains("detachment"));
+        assert!(
+            serde_json::from_str::<AdvisoryFinding>(&without)
+                .unwrap()
+                .evidence
+                .detachment
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn only_memory_kind_is_action_eligible() {
+        assert!(FindingKind::Memory.action_eligible());
+        assert!(!FindingKind::Cpu.action_eligible());
+        assert!(!FindingKind::Detached.action_eligible());
+    }
+
+    #[test]
     fn reference_is_stable() {
         let id = |kind| FindingId {
             pid: 42,
@@ -336,6 +427,10 @@ mod tests {
         };
         assert_eq!(id(FindingKind::Memory).reference(), "42-1700000000-memory");
         assert_eq!(id(FindingKind::Cpu).reference(), "42-1700000000-cpu");
+        assert_eq!(
+            id(FindingKind::Detached).reference(),
+            "42-1700000000-detached"
+        );
     }
 
     #[test]
@@ -355,7 +450,7 @@ mod tests {
 
     #[test]
     fn kind_and_confidence_display_matches_wire_names() {
-        for kind in [FindingKind::Cpu, FindingKind::Memory] {
+        for kind in [FindingKind::Cpu, FindingKind::Memory, FindingKind::Detached] {
             let wire = serde_json::to_string(&kind).unwrap();
             assert_eq!(kind.to_string(), wire.trim_matches('"'));
         }
@@ -372,6 +467,10 @@ mod tests {
             serde_json::to_string(&FindingKind::Memory).unwrap(),
             "\"memory\""
         );
+        assert_eq!(
+            serde_json::to_string(&FindingKind::Detached).unwrap(),
+            "\"detached\""
+        );
         assert_eq!(serde_json::to_string(&Confidence::Low).unwrap(), "\"low\"");
         assert_eq!(
             serde_json::to_string(&Confidence::Medium).unwrap(),
@@ -382,7 +481,7 @@ mod tests {
             "\"high\""
         );
 
-        for kind in [FindingKind::Cpu, FindingKind::Memory] {
+        for kind in [FindingKind::Cpu, FindingKind::Memory, FindingKind::Detached] {
             assert_eq!(
                 serde_json::from_str::<FindingKind>(&serde_json::to_string(&kind).unwrap())
                     .unwrap(),
