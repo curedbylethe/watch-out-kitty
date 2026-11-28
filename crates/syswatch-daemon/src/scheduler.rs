@@ -155,6 +155,7 @@ mod tests {
                 observed_at_ms: 2,
                 suggestions: None,
                 provenance: Default::default(),
+                session_evidence: Default::default(),
                 monitor: None,
             }
         }

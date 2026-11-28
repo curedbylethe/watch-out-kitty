@@ -7,7 +7,9 @@ use std::{
 
 use sysinfo::{MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+use crate::history::HistoryLimits;
 use crate::provenance::{ParentContext, ProcessProvenance};
+use crate::session::{SessionEvidence, collect_session_evidence};
 use crate::snapshot::{AggregateSnapshot, MemorySnapshot, ProcessSnapshot, SystemSnapshot};
 
 /// Stateful collector for aggregate CPU and physical-memory usage.
@@ -19,6 +21,7 @@ pub struct Collector {
     last_processes_updated_ms: Option<u64>,
     cached_processes: Vec<ProcessSnapshot>,
     provenance: BTreeMap<(u32, u64), ProcessProvenance>,
+    session_evidence: BTreeMap<(u32, u64), SessionEvidence>,
     #[cfg(test)]
     process_refresh_calls: usize,
 }
@@ -34,6 +37,7 @@ impl Collector {
             last_processes_updated_ms: None,
             cached_processes: Vec::new(),
             provenance: BTreeMap::new(),
+            session_evidence: BTreeMap::new(),
             #[cfg(test)]
             process_refresh_calls: 0,
         })
@@ -122,6 +126,10 @@ impl Collector {
             .unzip();
         self.cached_processes = processes;
         self.provenance = build_provenance(provenance_rows);
+        self.session_evidence = collect_session_evidence(
+            self.cached_processes.iter().map(ProcessSnapshot::identity),
+            HistoryLimits::default().max_processes,
+        );
         self.last_processes_updated_ms = Some(timestamp_ms());
         &self.cached_processes
     }
@@ -147,6 +155,19 @@ impl Collector {
     /// Returns provenance for one process identity from the latest scan.
     pub fn provenance_for(&self, identity: (u32, u64)) -> Option<&ProcessProvenance> {
         self.provenance.get(&identity)
+    }
+
+    /// Returns terminal and session evidence from the latest completed scan.
+    ///
+    /// The map is bounded by `HistoryLimits::max_processes` and is empty before
+    /// the first refresh. It is daemon-local and never sent over the socket.
+    pub fn session_evidence(&self) -> &BTreeMap<(u32, u64), SessionEvidence> {
+        &self.session_evidence
+    }
+
+    /// Returns session evidence for one process identity from the latest scan.
+    pub fn session_evidence_for(&self, identity: (u32, u64)) -> Option<&SessionEvidence> {
+        self.session_evidence.get(&identity)
     }
 
     /// Refreshes aggregate metrics and processes in one call.

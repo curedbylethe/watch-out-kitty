@@ -191,6 +191,7 @@ mod tests {
             observed_at_ms: 20,
             suggestions: Some(suggestions.clone()),
             provenance: Default::default(),
+            session_evidence: Default::default(),
             monitor: None,
         });
         let cached = latest.cached();
@@ -207,6 +208,7 @@ mod tests {
             observed_at_ms: 20,
             suggestions: None,
             provenance: Default::default(),
+            session_evidence: Default::default(),
             monitor: None,
         });
         let snapshot = latest.snapshot().unwrap();
@@ -262,6 +264,7 @@ mod tests {
                 findings,
             }),
             provenance: Default::default(),
+            session_evidence: Default::default(),
             monitor: None,
         }
     }
@@ -334,6 +337,7 @@ mod tests {
             observed_at_ms: 20,
             suggestions: None,
             provenance: Default::default(),
+            session_evidence: Default::default(),
             monitor: None,
         });
         latest.dismiss(finding(42, 1).id);
@@ -524,6 +528,7 @@ mod tests {
             observed_at_ms: T + 5_000,
             suggestions: None,
             provenance: Default::default(),
+            session_evidence: Default::default(),
             monitor: None,
         });
         assert_eq!(latest.alert_events(), before.as_slice());
@@ -544,6 +549,7 @@ mod tests {
             observed_at_ms: 20,
             suggestions: None,
             provenance: Default::default(),
+            session_evidence: Default::default(),
             monitor: None,
         });
         assert!(latest.action_state().is_none());
