@@ -7,6 +7,7 @@ pub mod collector;
 pub mod config;
 pub mod detector;
 pub mod eligibility;
+pub mod evaluation;
 pub mod findings;
 pub mod history;
 #[cfg(unix)]
@@ -34,6 +35,9 @@ pub use detector::{DetectorConfig, IdleMemoryCandidate};
 pub use eligibility::{
     Ancestry, AncestryOutcome, EligibilityAssessment, EligibilityReason, EligibilityState,
     MAX_ANCESTRY_DEPTH, SYSTEM_UID_THRESHOLD, TERMINAL_PROGRAMS, TerminalAssociation,
+};
+pub use evaluation::{
+    Detector, EvaluationOutcome, EvaluationRecord, EvaluationView, RejectionReason,
 };
 pub use findings::{
     AdvisoryFinding, Confidence, CpuActivity, FindingEvidence, FindingId, FindingKind,
