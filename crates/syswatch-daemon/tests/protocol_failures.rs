@@ -76,6 +76,90 @@ fn suggestions_version_mismatch_is_reported() {
 }
 
 #[test]
+fn explain_without_a_pid_is_malformed() {
+    let dir = TempDir::new();
+    let daemon = Daemon::start(&dir);
+    let response = request(
+        daemon.socket(),
+        &format!("{{\"version\":{PROTOCOL_VERSION},\"command\":\"explain\"}}\n"),
+    )
+    .unwrap();
+    assert!(
+        response.contains("\"code\":\"malformed_request\""),
+        "{response}"
+    );
+    assert!(response.contains("pid"), "{response}");
+}
+
+#[test]
+fn explain_with_a_finding_is_malformed() {
+    let dir = TempDir::new();
+    let daemon = Daemon::start(&dir);
+    let response = request(
+        daemon.socket(),
+        &format!(
+            "{{\"version\":{PROTOCOL_VERSION},\"command\":\"explain\",\"pid\":42,\"finding\":{{\"pid\":42,\"start_time_secs\":1,\"kind\":\"memory\"}}}}\n"
+        ),
+    )
+    .unwrap();
+    assert!(
+        response.contains("\"code\":\"malformed_request\""),
+        "{response}"
+    );
+    assert!(response.contains("finding"), "{response}");
+}
+
+#[test]
+fn explain_with_a_start_time_but_no_pid_is_malformed() {
+    let dir = TempDir::new();
+    let daemon = Daemon::start(&dir);
+    let response = request(
+        daemon.socket(),
+        &format!(
+            "{{\"version\":{PROTOCOL_VERSION},\"command\":\"explain\",\"start_time_secs\":1}}\n"
+        ),
+    )
+    .unwrap();
+    assert!(
+        response.contains("\"code\":\"malformed_request\""),
+        "{response}"
+    );
+    assert!(response.contains("pid"), "{response}");
+}
+
+#[test]
+fn dismiss_without_a_finding_is_malformed() {
+    let dir = TempDir::new();
+    let daemon = Daemon::start(&dir);
+    let response = request(
+        daemon.socket(),
+        &format!("{{\"version\":{PROTOCOL_VERSION},\"command\":\"dismiss\"}}\n"),
+    )
+    .unwrap();
+    assert!(
+        response.contains("\"code\":\"malformed_request\""),
+        "{response}"
+    );
+    assert!(response.contains("finding"), "{response}");
+}
+
+#[test]
+fn version_one_request_is_rejected_with_both_version_numbers() {
+    let dir = TempDir::new();
+    let daemon = Daemon::start(&dir);
+    let response = request(
+        daemon.socket(),
+        "{\"version\":1,\"command\":\"explain\",\"pid\":42}\n",
+    )
+    .unwrap();
+    assert!(
+        response.contains("\"code\":\"unsupported_version\""),
+        "{response}"
+    );
+    assert!(response.contains(&format!("version 1; this server speaks {PROTOCOL_VERSION}")));
+}
+
+#[test]
 fn suggestions_disconnect_before_reply_is_ignored() {
     let dir = TempDir::new();
     let daemon = Daemon::start(&dir);
