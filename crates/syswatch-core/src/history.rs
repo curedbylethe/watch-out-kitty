@@ -192,6 +192,14 @@ mod tests {
     }
 
     #[test]
+    fn default_observations_span_the_detached_span_floor() {
+        let limits = HistoryLimits::default();
+        let span_ms = (limits.max_observations_per_process.saturating_sub(1) as u64)
+            * crate::detector::DEFAULT_SCAN_INTERVAL_MS;
+        assert!(span_ms >= crate::detector::DEFAULT_MIN_DETACHED_SPAN_MS);
+    }
+
+    #[test]
     fn observation_count_is_capped() {
         let mut history = ProcessHistory::with_limits(limits(10, 3, 10_000));
         for timestamp in 1..=5 {
@@ -381,7 +389,8 @@ pub struct HistoryLimits {
 impl Default for HistoryLimits {
     fn default() -> Self {
         const MAX_PROCESSES: usize = 1_024;
-        const MAX_OBSERVATIONS_PER_PROCESS: usize = 60;
+        // Tied to detector::DEFAULT_MIN_DETACHED_SPAN_MS / DEFAULT_SCAN_INTERVAL_MS; 61 is the floor.
+        const MAX_OBSERVATIONS_PER_PROCESS: usize = 64;
         const MAX_AGE_MS: u64 = 600_000;
 
         Self {

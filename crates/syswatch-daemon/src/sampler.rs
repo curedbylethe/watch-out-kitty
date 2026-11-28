@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use syswatch_core::provenance::ProcessProvenance;
 use syswatch_core::session::SessionEvidence;
 use syswatch_core::{
-    AggregateSnapshot, Collector, DetectorConfig, ProcessHistory, ProcessSnapshot,
-    SuggestionsSnapshot, detector::detect_idle_memory_consumers, eligibility::monitor_identity,
+    AggregateSnapshot, Collector, DetachedContextDetector, Detector, DetectorConfig,
+    EvaluationView, IdleMemoryDetector, ProcessHistory, ProcessSnapshot, SuggestionsSnapshot,
+    eligibility::monitor_identity, findings,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -18,6 +19,9 @@ pub struct ProcessScan {
     pub session_evidence: BTreeMap<(u32, u64), SessionEvidence>,
     /// Identity of this daemon's own process, when it appears in the scan.
     pub monitor: Option<(u32, u64)>,
+    /// One evaluation per process and detector from this scan. Never serialized
+    /// directly; only the explanation view crosses the socket.
+    pub evaluations: Vec<syswatch_core::EvaluationRecord>,
 }
 
 pub trait Sampler {
@@ -66,22 +70,35 @@ impl Sampler for LiveSampler {
         let provenance = self.collector.provenance().clone();
         let session_evidence = self.collector.session_evidence().clone();
         let monitor = monitor_identity(&provenance);
-        let suggestions = suggestions_ready(
+        let mut evaluations = Vec::new();
+        let mut suggestions = None;
+        if suggestions_ready(
             started_at_ms,
             observed_at_ms,
             self.scans,
             &self.detector_config,
-        )
-        .then(|| SuggestionsSnapshot {
-            evaluated_at_ms: observed_at_ms,
-            processes_updated_at_ms: observed_at_ms,
-            findings: detect_idle_memory_consumers(
-                &self.history,
-                observed_at_ms,
-                &provenance,
-                &self.detector_config,
-            ),
-        });
+        ) {
+            let view = EvaluationView {
+                history: &self.history,
+                provenance: &provenance,
+                session: &session_evidence,
+                monitor,
+                now_ms: observed_at_ms,
+            };
+            let detectors: [&dyn Detector; 2] = [&IdleMemoryDetector, &DetachedContextDetector];
+            let mut findings = Vec::new();
+            for detector in detectors {
+                let (mut found, mut records) = detector.evaluate(&view, &self.detector_config);
+                findings.append(&mut found);
+                evaluations.append(&mut records);
+            }
+            findings::sort(&mut findings);
+            suggestions = Some(SuggestionsSnapshot {
+                evaluated_at_ms: observed_at_ms,
+                processes_updated_at_ms: observed_at_ms,
+                findings,
+            });
+        }
         ProcessScan {
             processes,
             observed_at_ms,
@@ -89,6 +106,7 @@ impl Sampler for LiveSampler {
             provenance,
             session_evidence,
             monitor,
+            evaluations,
         }
     }
 }
@@ -101,7 +119,7 @@ fn suggestions_ready(started_at_ms: u64, now_ms: u64, scans: u64, config: &Detec
 #[cfg(test)]
 mod tests {
     use super::{LiveSampler, Sampler, suggestions_ready};
-    use syswatch_core::DetectorConfig;
+    use syswatch_core::{DetectorConfig, FindingKind};
 
     #[test]
     fn suggestions_are_unavailable_before_the_observation_window() {
@@ -168,5 +186,15 @@ mod tests {
         let suggestions = scan.suggestions.expect("second scan is ready");
         assert_eq!(suggestions.evaluated_at_ms, scan.observed_at_ms);
         assert_eq!(suggestions.processes_updated_at_ms, scan.observed_at_ms);
+        assert!(
+            scan.evaluations
+                .iter()
+                .any(|record| record.kind == FindingKind::Memory)
+        );
+        assert!(
+            scan.evaluations
+                .iter()
+                .any(|record| record.kind == FindingKind::Detached)
+        );
     }
 }

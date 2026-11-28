@@ -1,5 +1,6 @@
 use std::process::ExitCode;
 use syswatch_core::MonitoringConfig;
+use syswatch_core::protocol::{ErrorCode, ProtocolError, Request, RequestCommand, Response};
 use syswatch_daemon::{
     DaemonError, clock::SystemClock, sampler::LiveSampler, scheduler::Scheduler, signals,
 };
@@ -40,17 +41,68 @@ fn run() -> Result<(), DaemonError> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .cached()
         },
-        move |command, finding| {
-            let latest = action_latest
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            syswatch_daemon::action::answer(
-                command,
-                finding,
-                latest.action_state().as_ref(),
-                max_observation_age_ms,
-                &mut syswatch_core::UnixSignalSender,
-            )
+        move |request: &Request| match request.command {
+            RequestCommand::ClosePreview | RequestCommand::CloseConfirm => {
+                let finding = request
+                    .finding
+                    .expect("decode_request requires a finding for close commands");
+                let latest = action_latest
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                syswatch_daemon::action::answer(
+                    request.command,
+                    finding,
+                    latest.action_state().as_ref(),
+                    max_observation_age_ms,
+                    &mut syswatch_core::UnixSignalSender,
+                )
+            }
+            RequestCommand::Dismiss => {
+                let finding = request
+                    .finding
+                    .expect("decode_request requires a finding for dismiss");
+                let mut latest = action_latest
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !latest.served(&finding) {
+                    return Response::error(ProtocolError {
+                        code: ErrorCode::NotFound,
+                        message: format!(
+                            "finding {} is not among the current advisory findings",
+                            finding.reference()
+                        ),
+                    });
+                }
+                latest.dismiss(finding);
+                Response::dismiss_result(finding)
+            }
+            RequestCommand::Explain => {
+                let pid = request
+                    .pid
+                    .expect("decode_request requires a pid for explain");
+                let latest = action_latest
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                latest
+                    .explanation(pid, request.start_time_secs)
+                    .map_or_else(
+                        || {
+                            Response::error(ProtocolError {
+                                code: ErrorCode::Unavailable,
+                                message:
+                                    "explain is not available until a process tick has completed"
+                                        .into(),
+                            })
+                        },
+                        Response::explain,
+                    )
+            }
+            RequestCommand::Status | RequestCommand::Processes | RequestCommand::Suggestions => {
+                Response::error(ProtocolError {
+                    code: ErrorCode::UnsupportedCommand,
+                    message: "not an action command".into(),
+                })
+            }
         },
     ) {
         Ok(server) => server,
