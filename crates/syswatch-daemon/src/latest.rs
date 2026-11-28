@@ -49,10 +49,11 @@ impl LatestSnapshot {
         self.aggregate = Some(aggregate);
     }
     pub fn set_processes(&mut self, processes: ProcessScan) {
+        // One record per process per detector, and two detectors today.
         self.evaluations = processes
             .evaluations
             .iter()
-            .take(HistoryLimits::default().max_processes)
+            .take(HistoryLimits::default().max_processes * 2)
             .cloned()
             .collect();
         self.refresh_dismissal();
@@ -437,19 +438,28 @@ mod tests {
     }
 
     #[test]
-    fn cached_evaluation_records_are_bounded_by_the_process_limit() {
+    fn cached_evaluation_records_are_bounded_per_process_and_detector() {
         let limit = HistoryLimits::default().max_processes;
-        let records = (0..(limit + 8) as u32)
-            .map(|pid| EvaluationRecord {
-                identity: (pid, 1),
-                kind: FindingKind::Cpu,
-                observed_at_ms: Some(20),
-                outcome: EvaluationOutcome::Rejected(syswatch_core::RejectionReason::NoHistoryRow),
+        // Detector-major order, as the sampler produces it: both kinds for every
+        // process must survive the cap, so the second detector is not truncated.
+        let records = (0..limit as u32)
+            .flat_map(|pid| {
+                [FindingKind::Cpu, FindingKind::Memory].map(|kind| EvaluationRecord {
+                    identity: (pid, 1),
+                    kind,
+                    observed_at_ms: Some(20),
+                    outcome: EvaluationOutcome::Rejected(
+                        syswatch_core::RejectionReason::NoHistoryRow,
+                    ),
+                })
             })
             .collect();
         let mut latest = LatestSnapshot::default();
         latest.set_processes(scan_with_evaluations(vec![], vec![], records));
-        assert_eq!(latest.evaluations.len(), limit);
+        assert_eq!(latest.evaluations.len(), limit * 2);
+        assert!(latest.evaluations.iter().any(|record| {
+            record.identity == ((limit - 1) as u32, 1) && record.kind == FindingKind::Memory
+        }));
     }
 
     #[test]

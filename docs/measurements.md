@@ -113,7 +113,8 @@ one a person watches, so this evidence alone cannot tell them apart.
 
 ### Evaluation records and explanations
 Once the observation window is ready, each process tick produces one
-evaluation record per process per detector, with a named outcome. The daemon caches at most 1024 records, the process limit, for
+evaluation record per process per detector, with a named outcome. The daemon
+caches at most two records per process, 2048 at the default process limit, for
 that tick. The records never cross the socket as raw session evidence: `wok
 explain` serves typed reasons, verdicts and detector outcomes from the cached
 tick only, resolves a PID against that tick, and reports an unobserved PID as
