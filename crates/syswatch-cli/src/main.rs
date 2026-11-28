@@ -26,6 +26,14 @@ fn main() {
             println!("{}", args::UPDATE_USAGE);
             return;
         }
+        args::Command::ExplainHelp => {
+            println!("{}", args::EXPLAIN_USAGE);
+            return;
+        }
+        args::Command::DismissHelp => {
+            println!("{}", args::DISMISS_USAGE);
+            return;
+        }
         args::Command::StatusHelp => {
             println!("{}", args::STATUS_USAGE);
             return;
@@ -42,6 +50,8 @@ fn main() {
         args::Command::UpdateDismiss => syswatch_core::protocol::RequestCommand::Status,
         args::Command::Top { .. } => syswatch_core::protocol::RequestCommand::Processes,
         args::Command::Suggestions => syswatch_core::protocol::RequestCommand::Suggestions,
+        args::Command::Explain { .. } => syswatch_core::protocol::RequestCommand::Explain,
+        args::Command::Dismiss { .. } => syswatch_core::protocol::RequestCommand::Dismiss,
         args::Command::Inspect { .. } => syswatch_core::protocol::RequestCommand::Suggestions,
         args::Command::SuggestionsHelp => {
             println!("{}", args::SUGGESTIONS_USAGE);
@@ -71,7 +81,24 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let response = match client::request(&path, request_command, None, client::TIMEOUT) {
+    let response = match &command {
+        args::Command::Explain {
+            pid,
+            start_time_secs,
+        } => client::request_with(
+            &path,
+            request_command,
+            None,
+            Some(*pid),
+            *start_time_secs,
+            client::TIMEOUT,
+        ),
+        args::Command::Dismiss { reference } => {
+            client::request(&path, request_command, Some(*reference), client::TIMEOUT)
+        }
+        _ => client::request(&path, request_command, None, client::TIMEOUT),
+    };
+    let response = match response {
         Ok(response) => response,
         Err(error) => {
             eprintln!("wok: {error}");
@@ -108,12 +135,16 @@ fn main() {
         args::Command::Inspect { reference } => {
             output::render_inspect(&response, reference, now_ms)
         }
+        args::Command::Explain { .. } => output::render_explain(&response, now_ms),
+        args::Command::Dismiss { reference } => output::render_dismiss(&response, reference),
         args::Command::Help => return,
         args::Command::Version => return,
         args::Command::VersionHelp => return,
         args::Command::StatusHelp => return,
         args::Command::TopHelp => return,
         args::Command::SuggestionsHelp => return,
+        args::Command::ExplainHelp => return,
+        args::Command::DismissHelp => return,
         args::Command::InspectHelp => return,
         args::Command::UpdateHelp => return,
         args::Command::UpdateDismissHelp => return,

@@ -1,5 +1,7 @@
 use syswatch_core::{
+    AttachmentGap, EvaluationOutcome, RejectionReason, ReportReason, ReportState, Resolution,
     action::{ActionDenial, ActionFailure, ActionOutcome},
+    explain::Disposition,
     findings::{self, FindingId},
     preflight,
     protocol::{ErrorCode, Response},
@@ -222,6 +224,202 @@ pub fn render_inspect(
     ))
 }
 
+/// Renders one evidence-only explanation. No line here authorizes an action.
+pub fn render_explain(response: &Response, now_ms: u64) -> Result<String, String> {
+    let explanation = match response {
+        Response::Explain { explanation, .. } => explanation,
+        Response::Error { code, message, .. } => {
+            return Err(format!("daemon error ({}): {message}", error_code(code)));
+        }
+        _ => return Err("invalid response from daemon: expected explain response".to_owned()),
+    };
+    let identity = match explanation.query.start_time_secs {
+        Some(start) => format!(
+            "Explanation: pid {} (start {}, {} ago)",
+            explanation.query.pid,
+            start,
+            format_age_ms(now_ms, start.saturating_mul(1000))
+        ),
+        None => format!(
+            "Explanation: pid {} (no start supplied)",
+            explanation.query.pid
+        ),
+    };
+    let resolution = match &explanation.resolution {
+        Resolution::Resolved {
+            pid,
+            start_time_secs,
+        } => format!("resolution: resolved {pid}-{start_time_secs}"),
+        Resolution::Ambiguous { candidates } => format!(
+            "resolution: ambiguous; candidates: {}",
+            candidates
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Resolution::StartTimeMismatch => "resolution: start time mismatch".to_owned(),
+        Resolution::NotObserved => "resolution: not observed".to_owned(),
+    };
+    let reasons = if explanation.report.reasons.is_empty() {
+        "none".to_owned()
+    } else {
+        explanation
+            .report
+            .reasons
+            .iter()
+            .map(report_reason_text)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let state = match explanation.report.state {
+        ReportState::Reportable => "reportable",
+        ReportState::Suppressed => "suppressed",
+    };
+    let mut lines = vec![
+        identity,
+        resolution,
+        format!("report: {state}; reasons: {reasons}"),
+    ];
+    for evaluation in &explanation.evaluations {
+        lines.push(format!(
+            "detector: {} -> {}",
+            evaluation.kind,
+            outcome_text(&evaluation.outcome)
+        ));
+    }
+    lines.push(match &explanation.disposition {
+        Disposition::Served { reference } => format!(
+            "disposition: served {}",
+            report::sanitize_field(reference, 64)
+        ),
+        Disposition::Dismissed { reference } => format!(
+            "disposition: dismissed {}",
+            report::sanitize_field(reference, 64)
+        ),
+        Disposition::NotReported => "disposition: not reported".to_owned(),
+    });
+    lines.push(
+        "Review suggestion only, not proof of abandonment or permission to terminate.".to_owned(),
+    );
+    Ok(lines.join("\n"))
+}
+
+/// Confirms one dismissal. A `not_found` reply is a runtime error for main to print.
+pub fn render_dismiss(response: &Response, reference: FindingId) -> Result<String, String> {
+    let dismissed = match response {
+        Response::DismissResult { dismissed, .. } => dismissed,
+        Response::Error { code, message, .. } => {
+            return Err(format!("daemon error ({}): {message}", error_code(code)));
+        }
+        _ => {
+            return Err(
+                "invalid response from daemon: expected dismiss result response".to_owned(),
+            );
+        }
+    };
+    if *dismissed != reference {
+        return Err(
+            "invalid response from daemon: dismiss result does not match request".to_owned(),
+        );
+    }
+    Ok(format!(
+        "dismissed {}; dismissal is in memory for this daemon's lifetime only",
+        dismissed.reference()
+    ))
+}
+
+/// Fallback for enum variants added after this client shipped: print the
+/// daemon's own variant name instead of inventing a label.
+fn debug_token(value: &impl std::fmt::Debug) -> String {
+    let debug = format!("{value:?}");
+    let mut token = String::new();
+    for (index, character) in debug.chars().enumerate() {
+        if character.is_ascii_uppercase() {
+            if index > 0 {
+                token.push('_');
+            }
+            token.push(character.to_ascii_lowercase());
+        } else {
+            token.push(character);
+        }
+    }
+    token
+}
+
+fn report_reason_text(reason: &ReportReason) -> String {
+    match reason {
+        ReportReason::MonitorProcess => "monitor process",
+        ReportReason::MonitorAncestor => "monitor ancestor",
+        ReportReason::PrivilegedOwner => "privileged owner",
+        ReportReason::SystemOwner => "system owner",
+        ReportReason::InteractiveTerminal => "interactive terminal",
+        ReportReason::InteractiveAncestorTerminal => "ancestor interactive terminal",
+        ReportReason::OwnTerminalProgram => "own terminal program",
+        ReportReason::AncestorTerminalProgram => "ancestor terminal program",
+        ReportReason::ProvenanceUnavailable => "provenance unavailable",
+        ReportReason::UnverifiableIdentity => "unverifiable identity",
+        ReportReason::MissingSessionEvidence => "missing session evidence",
+        ReportReason::AncestryIncomplete => "ancestry incomplete",
+        ReportReason::AncestryCycle => "ancestry cycle",
+        ReportReason::AncestryTooDeep => "ancestry too deep",
+        other => return debug_token(other),
+    }
+    .to_owned()
+}
+
+fn attachment_gap_text(gap: &AttachmentGap) -> String {
+    match gap {
+        AttachmentGap::ProvenanceUnavailable => "provenance unavailable",
+        AttachmentGap::UnverifiableIdentity => "unverifiable identity",
+        AttachmentGap::MissingSessionEvidence => "missing session evidence",
+        AttachmentGap::AncestryIncomplete => "ancestry incomplete",
+        AttachmentGap::AncestryCycle => "ancestry cycle",
+        AttachmentGap::AncestryTooDeep => "ancestry too deep",
+        other => return debug_token(other),
+    }
+    .to_owned()
+}
+
+fn rejection_reason_text(reason: &RejectionReason) -> String {
+    match reason {
+        RejectionReason::NoHistoryRow => "no history row".to_owned(),
+        RejectionReason::Disappeared => "disappeared".to_owned(),
+        RejectionReason::UnverifiableIdentity => "unverifiable identity".to_owned(),
+        RejectionReason::MissingOrFutureObservation => "missing or future observation".to_owned(),
+        RejectionReason::StaleObservation => "stale observation".to_owned(),
+        RejectionReason::TooFewValidSamples => "too few valid samples".to_owned(),
+        RejectionReason::SpanTooShort => "span too short".to_owned(),
+        RejectionReason::MemoryBelowFloor => "memory below floor".to_owned(),
+        RejectionReason::CpuAboveIdleCeiling => "CPU above idle ceiling".to_owned(),
+        RejectionReason::AttachmentNotDetached => "attachment not detached".to_owned(),
+        RejectionReason::AttachmentUnknown(gap) => {
+            format!("attachment unknown: {}", attachment_gap_text(gap))
+        }
+        RejectionReason::DetachedRunTooShort => "detached run too short".to_owned(),
+        RejectionReason::DetachedSpanTooShort => "detached span too short".to_owned(),
+        RejectionReason::NoDetachedCorroborator => "no detached corroborator".to_owned(),
+        RejectionReason::NotReportable(reasons) => format!(
+            "not reportable: {}",
+            reasons
+                .iter()
+                .map(report_reason_text)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        other => debug_token(other),
+    }
+}
+
+fn outcome_text(outcome: &EvaluationOutcome) -> String {
+    match outcome {
+        EvaluationOutcome::Reported { confidence } => format!("reported ({confidence})"),
+        EvaluationOutcome::Rejected(reason) => {
+            format!("rejected ({})", rejection_reason_text(reason))
+        }
+    }
+}
+
 /// Renders the labelled preview for one close request. Nothing was executed.
 pub fn render_close_preview(response: &Response) -> Result<String, String> {
     match response {
@@ -326,12 +524,15 @@ pub fn format_age_ms(now_ms: u64, then_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_age_ms, render_close_outcome, render_close_preview, render_inspect, render_status,
-        render_suggestions, render_top,
+        format_age_ms, render_close_outcome, render_close_preview, render_dismiss, render_explain,
+        render_inspect, render_status, render_suggestions, render_top,
     };
     use syswatch_core::{
-        MemorySnapshot,
+        DetectorEvaluation, Disposition, Explanation, ExplanationQuery, MemorySnapshot,
+        ReportVerdict, Resolution,
         action::{ActionDenial, ActionFailure, ActionOutcome},
+        advisory::{ReportReason, ReportState},
+        evaluation::{EvaluationOutcome, RejectionReason},
         findings::{
             AdvisoryFinding, Confidence, CpuActivity, FindingEvidence, FindingId, FindingKind,
             MemoryActivity,
@@ -777,6 +978,164 @@ mod tests {
         assert_eq!(
             render_inspect(&status(None, None), reference(42, 1, FindingKind::Cpu), NOW),
             Err("invalid response from daemon: expected suggestions response".to_owned())
+        );
+    }
+
+    fn explain(
+        query: ExplanationQuery,
+        resolution: Resolution,
+        report: ReportVerdict,
+        evaluations: Vec<DetectorEvaluation>,
+        disposition: Disposition,
+    ) -> Response {
+        Response::Explain {
+            version: PROTOCOL_VERSION,
+            explanation: Explanation {
+                query,
+                resolution,
+                report,
+                evaluations,
+                disposition,
+            },
+        }
+    }
+
+    #[test]
+    fn explain_renders_an_unobserved_pid_without_finding_data() {
+        let reply = explain(
+            ExplanationQuery {
+                pid: 99,
+                start_time_secs: None,
+            },
+            Resolution::NotObserved,
+            ReportVerdict {
+                state: ReportState::Suppressed,
+                reasons: vec![ReportReason::UnverifiableIdentity],
+            },
+            Vec::new(),
+            Disposition::NotReported,
+        );
+        assert_eq!(
+            render_explain(&reply, NOW).unwrap(),
+            concat!(
+                "Explanation: pid 99 (no start supplied)\n",
+                "resolution: not observed\n",
+                "report: suppressed; reasons: unverifiable identity\n",
+                "disposition: not reported\n",
+                "Review suggestion only, not proof of abandonment or permission to terminate."
+            )
+        );
+    }
+
+    #[test]
+    fn explain_renders_resolution_every_reason_and_each_detector() {
+        let reply = explain(
+            ExplanationQuery {
+                pid: 42,
+                start_time_secs: Some(1_700_000_000),
+            },
+            Resolution::Resolved {
+                pid: 42,
+                start_time_secs: 1_700_000_000,
+            },
+            ReportVerdict {
+                state: ReportState::Reportable,
+                reasons: vec![
+                    ReportReason::MonitorProcess,
+                    ReportReason::AncestryIncomplete,
+                ],
+            },
+            vec![
+                DetectorEvaluation {
+                    kind: FindingKind::Cpu,
+                    outcome: EvaluationOutcome::Rejected(RejectionReason::TooFewValidSamples),
+                },
+                DetectorEvaluation {
+                    kind: FindingKind::Detached,
+                    outcome: EvaluationOutcome::Reported {
+                        confidence: Confidence::Medium,
+                    },
+                },
+            ],
+            Disposition::Served {
+                reference: "42-1700000000-detached".to_owned(),
+            },
+        );
+        assert_eq!(
+            render_explain(&reply, NOW).unwrap(),
+            concat!(
+                "Explanation: pid 42 (start 1700000000, 0.5s ago)\n",
+                "resolution: resolved 42-1700000000\n",
+                "report: reportable; reasons: monitor process, ancestry incomplete\n",
+                "detector: cpu -> rejected (too few valid samples)\n",
+                "detector: detached -> reported (medium)\n",
+                "disposition: served 42-1700000000-detached\n",
+                "Review suggestion only, not proof of abandonment or permission to terminate."
+            )
+        );
+    }
+
+    #[test]
+    fn explain_distinguishes_a_start_mismatch_from_not_observed() {
+        let reply = explain(
+            ExplanationQuery {
+                pid: 42,
+                start_time_secs: Some(7),
+            },
+            Resolution::StartTimeMismatch,
+            ReportVerdict {
+                state: ReportState::Suppressed,
+                reasons: Vec::new(),
+            },
+            Vec::new(),
+            Disposition::NotReported,
+        );
+        let rendered = render_explain(&reply, NOW).unwrap();
+        assert!(
+            rendered.contains("resolution: start time mismatch"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("not observed"), "{rendered}");
+        assert!(
+            rendered.contains("report: suppressed; reasons: none"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn explain_reports_daemon_errors_and_wrong_response_kind() {
+        let unavailable = Response::error(ProtocolError {
+            code: ErrorCode::Unavailable,
+            message: "no process tick has completed".to_owned(),
+        });
+        assert_eq!(
+            render_explain(&unavailable, NOW),
+            Err("daemon error (unavailable): no process tick has completed".to_owned())
+        );
+        assert_eq!(
+            render_explain(&status(None, None), NOW),
+            Err("invalid response from daemon: expected explain response".to_owned())
+        );
+    }
+
+    #[test]
+    fn dismiss_renders_one_confirmation_and_reports_not_found() {
+        let reference = reference(42, 1, FindingKind::Memory);
+        let reply = Response::DismissResult {
+            version: PROTOCOL_VERSION,
+            dismissed: reference,
+        };
+        assert_eq!(
+            render_dismiss(&reply, reference).unwrap(),
+            "dismissed 42-1-memory; dismissal is in memory for this daemon's lifetime only"
+        );
+        let not_found = Response::error(ProtocolError {
+            code: ErrorCode::NotFound,
+            message: "finding 42-1-memory is not among the current advisory findings".to_owned(),
+        });
+        assert_eq!(
+            render_dismiss(&not_found, reference),
+            Err("daemon error (not_found): finding 42-1-memory is not among the current advisory findings".to_owned())
         );
     }
 
