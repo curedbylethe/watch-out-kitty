@@ -1,6 +1,7 @@
 //! Core types and logic for wok.
 
 pub mod action;
+pub mod advisory;
 pub mod alerts;
 pub mod collector;
 pub mod config;
@@ -21,6 +22,10 @@ pub mod update;
 pub use action::UnixSignalSender;
 pub use action::{
     ActionDenial, ActionFailure, ActionOutcome, ActionRequest, SignalDelivery, SignalSender,
+};
+pub use advisory::{
+    AttachmentAncestor, AttachmentEvidence, AttachmentGap, AttachmentVerdict, ReportAssessment,
+    ReportReason, ReportState,
 };
 pub use alerts::{AlertEvent, AlertPolicy, AlertReason, DEFAULT_ALERT_COOLDOWN_MS};
 pub use collector::Collector;
