@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use syswatch_core::provenance::ProcessProvenance;
+use syswatch_core::session::SessionEvidence;
 use syswatch_core::{
     AggregateSnapshot, Collector, DetectorConfig, ProcessHistory, ProcessSnapshot,
     SuggestionsSnapshot, detector::detect_idle_memory_consumers, eligibility::monitor_identity,
@@ -13,6 +14,8 @@ pub struct ProcessScan {
     pub suggestions: Option<SuggestionsSnapshot>,
     /// Provenance from the same scan. Daemon-local: never serialized.
     pub provenance: BTreeMap<(u32, u64), ProcessProvenance>,
+    /// Session evidence from the same scan. Daemon-local: never serialized.
+    pub session_evidence: BTreeMap<(u32, u64), SessionEvidence>,
     /// Identity of this daemon's own process, when it appears in the scan.
     pub monitor: Option<(u32, u64)>,
 }
@@ -61,6 +64,7 @@ impl Sampler for LiveSampler {
         let started_at_ms = *self.started_at_ms.get_or_insert(observed_at_ms);
         self.scans = self.scans.saturating_add(1);
         let provenance = self.collector.provenance().clone();
+        let session_evidence = self.collector.session_evidence().clone();
         let monitor = monitor_identity(&provenance);
         let suggestions = suggestions_ready(
             started_at_ms,
@@ -83,6 +87,7 @@ impl Sampler for LiveSampler {
             observed_at_ms,
             suggestions,
             provenance,
+            session_evidence,
             monitor,
         }
     }

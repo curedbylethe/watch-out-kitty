@@ -14,6 +14,7 @@ pub mod preflight;
 pub mod protocol;
 pub mod provenance;
 pub mod report;
+pub mod session;
 pub mod snapshot;
 pub mod update;
 #[cfg(unix)]
@@ -39,6 +40,7 @@ pub use preflight::{
     PreflightRequest, RequestedAction,
 };
 pub use protocol::UpdateNotice;
+pub use session::{SessionEvidence, TerminalEvidence};
 pub use snapshot::{AggregateSnapshot, MemorySnapshot, ProcessSnapshot, SystemSnapshot};
 pub use update::{
     CommandRunner, CurlRunner, Release, StatePathError, UPDATE_FEED_URL, Version, check, disabled,
