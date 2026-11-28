@@ -7,11 +7,27 @@ use common::{
     socket_path, wait_for_exit, wait_until,
 };
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
-use syswatch_core::protocol::RequestCommand;
+use syswatch_core::{
+    AdvisoryFinding, Confidence, DetachmentCorroborator, DetachmentEvidence, EvaluationOutcome,
+    EvaluationRecord, FindingEvidence, FindingId, FindingKind, ProcessSnapshot,
+    SuggestionsSnapshot, UnixSignalSender,
+    collector::timestamp_ms,
+    protocol::{ErrorCode, ProtocolError, Request, RequestCommand, Response},
+};
+use syswatch_daemon::{
+    action,
+    ipc::{ServerHandle, start},
+    latest::LatestSnapshot,
+    sampler::ProcessScan,
+};
 
 #[test]
 fn status_command_prints_the_cached_telemetry() {
@@ -452,4 +468,167 @@ fn update_dismiss_without_a_notice_writes_nothing() {
         "the state directory must not be created"
     );
     assert!(daemon.socket().exists());
+}
+
+/// One live socket server with a seeded scan: a detached finding is served
+/// without waiting minutes for the detector's sustained-evidence thresholds.
+#[test]
+fn explain_and_dismiss_work_against_a_live_daemon() {
+    let dir = TempDir::new();
+    let finding = AdvisoryFinding {
+        id: FindingId {
+            pid: 42,
+            start_time_secs: 100,
+            kind: FindingKind::Detached,
+        },
+        confidence: Confidence::Medium,
+        observed_at_ms: timestamp_ms(),
+        explanation: "pid ran without an interactive session".to_owned(),
+        evidence: FindingEvidence {
+            sample_count: 12,
+            span_ms: 300_000,
+            cpu: None,
+            memory: None,
+            detachment: Some(DetachmentEvidence {
+                run_scans: 12,
+                detached_scans: 12,
+                corroborator: DetachmentCorroborator::Cpu,
+            }),
+        },
+    };
+    let now_ms = timestamp_ms();
+    let scan = ProcessScan {
+        processes: vec![ProcessSnapshot {
+            pid: 42,
+            parent_pid: Some(1),
+            name: "worker".to_owned(),
+            cpu_usage_percent: 0.0,
+            memory_bytes: 1,
+            start_time_secs: 100,
+        }],
+        observed_at_ms: now_ms,
+        suggestions: Some(SuggestionsSnapshot {
+            evaluated_at_ms: now_ms,
+            processes_updated_at_ms: now_ms,
+            findings: vec![finding.clone()],
+        }),
+        provenance: std::collections::BTreeMap::new(),
+        session_evidence: std::collections::BTreeMap::new(),
+        monitor: Some((999_999, 999_999)),
+        evaluations: vec![EvaluationRecord {
+            identity: finding.id.identity(),
+            kind: finding.id.kind,
+            observed_at_ms: Some(now_ms),
+            outcome: EvaluationOutcome::Reported {
+                confidence: finding.confidence,
+            },
+        }],
+    };
+    let latest = Arc::new(Mutex::new(LatestSnapshot::default()));
+    latest.lock().unwrap().set_processes(scan);
+    let cache = Arc::clone(&latest);
+    let commands = Arc::clone(&latest);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&requests);
+    let socket: PathBuf = socket_path(&dir);
+    let server: ServerHandle = start(
+        socket.clone(),
+        move || cache.lock().unwrap().cached(),
+        move |request: &Request| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            match request.command {
+                RequestCommand::ClosePreview | RequestCommand::CloseConfirm => {
+                    let id = request.finding.expect("close requires a finding");
+                    let cached = commands.lock().unwrap();
+                    action::answer(
+                        request.command,
+                        id,
+                        cached.action_state().as_ref(),
+                        60_000,
+                        &mut UnixSignalSender,
+                    )
+                }
+                RequestCommand::Dismiss => {
+                    let id = request.finding.expect("dismiss requires a finding");
+                    let mut cached = commands.lock().unwrap();
+                    if !cached.served(&id) {
+                        return Response::error(ProtocolError {
+                            code: ErrorCode::NotFound,
+                            message: format!("finding {} is not served", id.reference()),
+                        });
+                    }
+                    cached.dismiss(id);
+                    Response::dismiss_result(id)
+                }
+                RequestCommand::Explain => {
+                    let pid = request.pid.expect("explain requires a pid");
+                    commands
+                        .lock()
+                        .unwrap()
+                        .explanation(pid, request.start_time_secs)
+                        .map_or_else(
+                            || {
+                                Response::error(ProtocolError {
+                                    code: ErrorCode::Unavailable,
+                                    message: "no process tick has completed".to_owned(),
+                                })
+                            },
+                            Response::explain,
+                        )
+                }
+                RequestCommand::Suggestions => {
+                    Response::suggestions(commands.lock().unwrap().cached().suggestions.as_ref())
+                }
+                RequestCommand::Status | RequestCommand::Processes => {
+                    Response::error(ProtocolError {
+                        code: ErrorCode::UnsupportedCommand,
+                        message: "not a command for this handler".to_owned(),
+                    })
+                }
+            }
+        },
+    )
+    .expect("start seeded daemon server");
+
+    let explained = run_cli(&socket, &["explain", "42"]);
+    let stdout = String::from_utf8_lossy(&explained.stdout);
+    assert!(explained.status.success(), "stderr: {:?}", explained.stderr);
+    for line in [
+        "Explanation: pid 42",
+        "resolution: resolved 42-100",
+        "detector: detached -> reported (medium)",
+        "disposition: served 42-100-detached",
+        "Review suggestion only, not proof of abandonment or permission to terminate.",
+    ] {
+        assert!(stdout.contains(line), "missing {line:?} in {stdout}");
+    }
+
+    let dismissed = run_cli(&socket, &["dismiss", "42-100-detached"]);
+    let stdout = String::from_utf8_lossy(&dismissed.stdout);
+    assert!(dismissed.status.success(), "stderr: {:?}", dismissed.stderr);
+    assert_eq!(
+        stdout.trim_end(),
+        "dismissed 42-100-detached; dismissal is in memory for this daemon's lifetime only"
+    );
+
+    let suggestions = run_cli(&socket, &["suggestions"]);
+    let stdout = String::from_utf8_lossy(&suggestions.stdout);
+    assert!(
+        suggestions.status.success(),
+        "stderr: {:?}",
+        suggestions.stderr
+    );
+    assert!(!stdout.contains("42-100-detached"), "{stdout}");
+
+    let before_close = requests.load(Ordering::Relaxed);
+    let refused = run_cli(&socket, &["close", "42-100-detached"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("detached findings are advisory only"),
+        "{stderr}"
+    );
+    assert_eq!(requests.load(Ordering::Relaxed), before_close);
+
+    server.shutdown().unwrap();
 }

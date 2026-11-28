@@ -169,6 +169,15 @@ fn run_close(reference: syswatch_core::findings::FindingId) -> i32 {
         protocol::{RequestCommand, Response},
     };
 
+    // Courtesy only: the core preflight denial is the guard. Refuse here so no
+    // request is sent for a kind that can never authorize a signal.
+    if reference.kind == syswatch_core::findings::FindingKind::Detached {
+        eprintln!(
+            "wok: close refuses {}; detached findings are advisory only",
+            reference.reference()
+        );
+        return 2;
+    }
     if !std::io::stdin().is_terminal() {
         eprintln!("wok: close requires an interactive terminal; no action was requested");
         return 1;
