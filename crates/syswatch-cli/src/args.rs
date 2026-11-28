@@ -96,7 +96,7 @@ pub const INSPECT_USAGE: &str = "Usage: wok inspect <finding-reference>
 Print the cached evidence for one advisory finding.
 
 Arguments:
-  <finding-reference>  pid-start_time_secs-kind, for example 42-1700000000-memory
+  <finding-reference>  pid-start_time_secs-kind, for example 42-1700000000-detached
 
 Options:
   -h, --help           Show this help";
@@ -390,7 +390,12 @@ fn parse_reference(value: &str) -> Result<FindingId, String> {
     let kind = match *kind {
         "cpu" => FindingKind::Cpu,
         "memory" => FindingKind::Memory,
-        _ => return Err("invalid finding reference: kind must be cpu or memory".to_owned()),
+        "detached" => FindingKind::Detached,
+        _ => {
+            return Err(
+                "invalid finding reference: kind must be cpu, memory or detached".to_owned(),
+            );
+        }
     };
     Ok(FindingId {
         pid,
@@ -917,7 +922,7 @@ mod tests {
 
     #[test]
     fn dismiss_accepts_every_reference_and_rejects_a_bare_pid() {
-        for kind in [FindingKind::Cpu, FindingKind::Memory] {
+        for kind in [FindingKind::Cpu, FindingKind::Memory, FindingKind::Detached] {
             let id = FindingId {
                 pid: 42,
                 start_time_secs: 1,
@@ -1097,7 +1102,7 @@ mod tests {
 
     #[test]
     fn inspect_accepts_every_printed_reference() {
-        for kind in [FindingKind::Cpu, FindingKind::Memory] {
+        for kind in [FindingKind::Cpu, FindingKind::Memory, FindingKind::Detached] {
             let id = FindingId {
                 pid: 42,
                 start_time_secs: 1_700_000_000,
@@ -1155,11 +1160,11 @@ mod tests {
             ),
             (
                 "42-5-disk",
-                "invalid finding reference: kind must be cpu or memory",
+                "invalid finding reference: kind must be cpu, memory or detached",
             ),
             (
                 "42-5-Memory",
-                "invalid finding reference: kind must be cpu or memory",
+                "invalid finding reference: kind must be cpu, memory or detached",
             ),
         ];
         for (value, message) in cases {
