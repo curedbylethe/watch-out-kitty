@@ -15,6 +15,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::eligibility::{
     Ancestry, AncestryOutcome, SYSTEM_UID_THRESHOLD, is_terminal_program, walk_ancestry,
 };
@@ -36,7 +38,8 @@ pub enum AttachmentVerdict {
 
 /// Named gap behind an [`AttachmentVerdict::Unknown`] verdict.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AttachmentGap {
     /// The identity was absent from the provenance scan.
     ProvenanceUnavailable,
@@ -79,7 +82,8 @@ pub struct AttachmentEvidence {
 }
 
 /// Whether an identity may be reported read-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReportState {
     /// No positive evidence of interaction was found.
     Reportable,
@@ -89,7 +93,8 @@ pub enum ReportState {
 
 /// Reason recorded by [`assess`]. Only interaction and identity reasons suppress.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReportReason {
     /// The assessed identity is the monitor process.
     MonitorProcess,

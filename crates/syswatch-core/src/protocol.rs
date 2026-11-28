@@ -7,6 +7,7 @@ use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 
 use crate::action::ActionOutcome;
+use crate::explain::Explanation;
 use crate::findings::{self, AdvisoryFinding, FindingId, SuggestionsSnapshot};
 use crate::preflight::PreflightAssessment;
 use crate::snapshot::{AggregateSnapshot, ProcessSnapshot, SystemSnapshot};
@@ -34,6 +35,12 @@ pub struct Request {
     /// every other command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finding: Option<FindingId>,
+    /// Process identifier for `explain`; rejected by every other command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Start time for `explain`; rejected without `pid` or by other commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time_secs: Option<u64>,
 }
 
 /// Supported operations. The monitoring commands are read-only; the close
@@ -47,6 +54,10 @@ pub enum RequestCommand {
     Processes,
     /// Request the latest advisory findings.
     Suggestions,
+    /// Hide one served finding identity from the suggestions view.
+    Dismiss,
+    /// Explain why an observed PID did or did not become a finding.
+    Explain,
     /// Preview a fresh preflight for one finding identity. Sends no signal.
     #[serde(rename = "close_preview")]
     ClosePreview,
@@ -151,6 +162,20 @@ pub enum Response {
         /// Typed action outcome.
         outcome: ActionOutcome,
     },
+    /// Identity hidden from the served suggestions view.
+    DismissResult {
+        /// Protocol version used by this response.
+        version: u32,
+        /// Full finding identity that was dismissed.
+        dismissed: FindingId,
+    },
+    /// Evidence-only answer about one observed PID.
+    Explain {
+        /// Protocol version used by this response.
+        version: u32,
+        /// Typed explanation built from the cached process tick.
+        explanation: Explanation,
+    },
     /// Error response for a rejected request.
     Error {
         /// Protocol version used by this response.
@@ -245,6 +270,22 @@ impl Response {
         }
     }
 
+    /// Build a dismissal confirmation for one complete finding identity.
+    pub fn dismiss_result(dismissed: FindingId) -> Self {
+        Self::DismissResult {
+            version: PROTOCOL_VERSION,
+            dismissed,
+        }
+    }
+
+    /// Build an explanation response from cached evidence only.
+    pub fn explain(explanation: Explanation) -> Self {
+        Self::Explain {
+            version: PROTOCOL_VERSION,
+            explanation,
+        }
+    }
+
     /// Build an error response from a protocol error.
     pub fn error(error: ProtocolError) -> Self {
         Self::Error {
@@ -292,6 +333,10 @@ pub fn decode_request(line: &str) -> Result<Request, ProtocolError> {
         command: String,
         #[serde(default)]
         finding: Option<FindingId>,
+        #[serde(default)]
+        pid: Option<u32>,
+        #[serde(default)]
+        start_time_secs: Option<u64>,
     }
 
     let raw: RawRequest = serde_json::from_str(line).map_err(|_| malformed_request())?;
@@ -308,25 +353,53 @@ pub fn decode_request(line: &str) -> Result<Request, ProtocolError> {
         }
     };
 
-    let needs_finding = matches!(
-        command,
-        RequestCommand::ClosePreview | RequestCommand::CloseConfirm
-    );
-    match (needs_finding, raw.finding.is_some()) {
-        (true, false) => Err(ProtocolError {
-            code: ErrorCode::MalformedRequest,
-            message: "close requests require a finding object".into(),
-        }),
-        (false, true) => Err(ProtocolError {
-            code: ErrorCode::MalformedRequest,
-            message: "only close requests accept a finding object".into(),
-        }),
-        _ => Ok(Request {
-            version: raw.version,
-            command,
-            finding: raw.finding,
-        }),
+    let malformed = |message: &str| ProtocolError {
+        code: ErrorCode::MalformedRequest,
+        message: message.into(),
+    };
+    if raw.start_time_secs.is_some() && raw.pid.is_none() {
+        return Err(malformed("a start time requires a pid"));
     }
+    if raw.pid.is_some() && command != RequestCommand::Explain {
+        return Err(malformed("only explain requests accept a pid"));
+    }
+    if raw.start_time_secs.is_some() && command != RequestCommand::Explain {
+        return Err(malformed("only explain requests accept a start time"));
+    }
+    match command {
+        RequestCommand::ClosePreview | RequestCommand::CloseConfirm => {
+            if raw.finding.is_none() {
+                return Err(malformed("close requests require a finding object"));
+            }
+        }
+        RequestCommand::Dismiss => {
+            if raw.finding.is_none() {
+                return Err(malformed("dismiss requests require a finding object"));
+            }
+        }
+        RequestCommand::Explain => {
+            if raw.finding.is_some() {
+                return Err(malformed("explain requests do not accept a finding object"));
+            }
+            if raw.pid.is_none() {
+                return Err(malformed("explain requests require a pid"));
+            }
+        }
+        RequestCommand::Status | RequestCommand::Processes | RequestCommand::Suggestions => {
+            if raw.finding.is_some() {
+                return Err(malformed(
+                    "only close and dismiss requests accept a finding object",
+                ));
+            }
+        }
+    }
+    Ok(Request {
+        version: raw.version,
+        command,
+        finding: raw.finding,
+        pid: raw.pid,
+        start_time_secs: raw.start_time_secs,
+    })
 }
 
 fn malformed_request() -> ProtocolError {
@@ -393,6 +466,8 @@ mod tests {
                 version: PROTOCOL_VERSION,
                 command,
                 finding: None,
+                pid: None,
+                start_time_secs: None,
             };
             assert_eq!(serde_json::to_string(&request).unwrap(), json);
             assert_eq!(serde_json::from_str::<Request>(json).unwrap(), request);
@@ -814,6 +889,8 @@ mod tests {
                 version: PROTOCOL_VERSION,
                 command,
                 finding: Some(close_finding()),
+                pid: None,
+                start_time_secs: None,
             };
             assert_eq!(encode_line(&request).unwrap(), json);
             assert_eq!(decode_request(&json).unwrap(), request);
@@ -888,6 +965,151 @@ mod tests {
             r#""outcome":{"denied":{"reasons":[{"preflight":{"ineligible":"monitor_process"}}]}}"#
         ));
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), denied);
+    }
+
+    fn dismiss_finding() -> crate::FindingId {
+        crate::FindingId {
+            pid: 42,
+            start_time_secs: 5,
+            kind: crate::FindingKind::Memory,
+        }
+    }
+
+    fn explanation() -> crate::Explanation {
+        use crate::advisory::ReportState;
+        use crate::evaluation::EvaluationOutcome;
+        use crate::explain::{
+            DetectorEvaluation, Disposition, Explanation, ExplanationQuery, ReportVerdict,
+            Resolution,
+        };
+
+        Explanation {
+            query: ExplanationQuery {
+                pid: 42,
+                start_time_secs: Some(5),
+            },
+            resolution: Resolution::Resolved {
+                pid: 42,
+                start_time_secs: 5,
+            },
+            report: ReportVerdict {
+                state: ReportState::Reportable,
+                reasons: vec![],
+            },
+            evaluations: vec![DetectorEvaluation {
+                kind: crate::FindingKind::Memory,
+                outcome: EvaluationOutcome::Reported {
+                    confidence: crate::Confidence::Medium,
+                },
+            }],
+            disposition: Disposition::Served {
+                reference: "42-5-memory".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn dismiss_request_round_trips_with_a_pinned_wire_string() {
+        let json = r#"{"version":2,"command":"dismiss","finding":{"pid":42,"start_time_secs":5,"kind":"memory"}}"#;
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            command: RequestCommand::Dismiss,
+            finding: Some(dismiss_finding()),
+            pid: None,
+            start_time_secs: None,
+        };
+        assert_eq!(encode_line(&request).unwrap(), json);
+        assert_eq!(decode_request(json).unwrap(), request);
+    }
+
+    #[test]
+    fn explain_request_round_trips_with_pinned_wire_strings() {
+        for (json, start_time_secs) in [
+            (r#"{"version":2,"command":"explain","pid":42}"#, None),
+            (
+                r#"{"version":2,"command":"explain","pid":42,"start_time_secs":5}"#,
+                Some(5),
+            ),
+        ] {
+            let request = Request {
+                version: PROTOCOL_VERSION,
+                command: RequestCommand::Explain,
+                finding: None,
+                pid: Some(42),
+                start_time_secs,
+            };
+            assert_eq!(encode_line(&request).unwrap(), json);
+            assert_eq!(decode_request(json).unwrap(), request);
+        }
+    }
+
+    #[test]
+    fn new_commands_reject_unexpected_payloads() {
+        let finding = r#""finding":{"pid":42,"start_time_secs":5,"kind":"memory"}"#;
+        let cases = [
+            (r#"{"version":2,"command":"dismiss"}"#, "finding"),
+            (
+                &format!(r#"{{"version":2,"command":"dismiss","pid":42,{finding}}}"#),
+                "pid",
+            ),
+            (r#"{"version":2,"command":"explain"}"#, "pid"),
+            (
+                &format!(r#"{{"version":2,"command":"explain","pid":42,{finding}}}"#),
+                "finding",
+            ),
+            (
+                r#"{"version":2,"command":"explain","start_time_secs":5}"#,
+                "pid",
+            ),
+            (r#"{"version":2,"command":"status","pid":42}"#, "pid"),
+        ];
+        for (json, expected) in cases {
+            let error = decode_request(json).unwrap_err();
+            assert_eq!(error.code, ErrorCode::MalformedRequest, "{json}");
+            assert!(
+                error.message.contains(expected),
+                "{json}: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn dismiss_and_explain_replies_have_pinned_kinds() {
+        let dismissed = Response::dismiss_result(dismiss_finding());
+        let json = encode_line(&dismissed).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"dismiss_result","version":2,"dismissed":{"pid":42,"start_time_secs":5,"kind":"memory"}}"#
+        );
+        assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), dismissed);
+
+        let explained = Response::explain(explanation());
+        let json = encode_line(&explained).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"explain","version":2,"explanation":{"query":{"pid":42,"start_time_secs":5},"resolution":{"kind":"resolved","pid":42,"start_time_secs":5},"report":{"state":"reportable","reasons":[]},"evaluations":[{"kind":"memory","outcome":{"reported":{"confidence":"medium"}}}],"disposition":{"kind":"served","reference":"42-5-memory"}}}"#
+        );
+        assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), explained);
+    }
+
+    #[test]
+    fn detached_finding_wire_shape_is_stable() {
+        use crate::{DetachmentCorroborator, DetachmentEvidence, FindingKind};
+        let mut detached = finding(42);
+        detached.id.kind = FindingKind::Detached;
+        detached.evidence.detachment = Some(DetachmentEvidence {
+            run_scans: 12,
+            detached_scans: 12,
+            corroborator: DetachmentCorroborator::Cpu,
+        });
+        let response = Response::suggestions(Some(&suggestions(vec![detached])));
+        let json = encode_line(&response).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"suggestions","version":2,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"detached"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200},"detachment":{"run_scans":12,"detached_scans":12,"corroborator":"cpu"}}}]}"#
+        );
+        assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);
     }
 
     #[test]

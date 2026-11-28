@@ -8,6 +8,7 @@ pub mod config;
 pub mod detector;
 pub mod eligibility;
 pub mod evaluation;
+pub mod explain;
 pub mod findings;
 pub mod history;
 #[cfg(unix)]
@@ -42,6 +43,9 @@ pub use eligibility::{
 };
 pub use evaluation::{
     Detector, EvaluationOutcome, EvaluationRecord, EvaluationView, RejectionReason,
+};
+pub use explain::{
+    DetectorEvaluation, Disposition, Explanation, ExplanationQuery, ReportVerdict, Resolution,
 };
 pub use findings::{
     AdvisoryFinding, Confidence, CpuActivity, DetachmentCorroborator, DetachmentEvidence,
