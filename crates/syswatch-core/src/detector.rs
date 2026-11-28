@@ -295,28 +295,6 @@ impl Detector for IdleMemoryDetector {
     }
 }
 
-/// Returns advisory findings for eligible possible idle memory consumers.
-///
-/// A zero start time never yields a finding, because it has no candidate.
-pub fn detect_idle_memory_consumers(
-    history: &ProcessHistory,
-    now_ms: u64,
-    provenance: &BTreeMap<(u32, u64), ProcessProvenance>,
-    config: &DetectorConfig,
-) -> Vec<AdvisoryFinding> {
-    // shortcut: this signature has no session map, so every report carries
-    // MissingSessionEvidence; stage 05 passes the scan's map and restores High.
-    let session = BTreeMap::new();
-    let view = EvaluationView {
-        history,
-        provenance,
-        session: &session,
-        monitor: eligibility::monitor_identity(provenance),
-        now_ms,
-    };
-    IdleMemoryDetector.evaluate(&view, config).0
-}
-
 /// Consecutive scans at the process interval, ending at the newest observation.
 struct DetachedRun {
     scans: usize,
@@ -721,7 +699,23 @@ mod tests {
         h: &ProcessHistory,
         rows: &BTreeMap<(u32, u64), ProcessProvenance>,
     ) -> Vec<AdvisoryFinding> {
-        detect_idle_memory_consumers(h, 120_001, rows, &DetectorConfig::default())
+        detect_at(h, 120_001, rows)
+    }
+
+    fn detect_at(
+        h: &ProcessHistory,
+        now_ms: u64,
+        rows: &BTreeMap<(u32, u64), ProcessProvenance>,
+    ) -> Vec<AdvisoryFinding> {
+        let session = BTreeMap::new();
+        let view = EvaluationView {
+            history: h,
+            provenance: rows,
+            session: &session,
+            monitor: eligibility::monitor_identity(rows),
+            now_ms,
+        };
+        IdleMemoryDetector.evaluate(&view, &DetectorConfig::default()).0
     }
 
     #[test]
@@ -880,12 +874,7 @@ mod tests {
         p.start_time_secs = 2000;
         h.record_scan(120_002, &[p.clone()]);
         h.record_scan(120_003, &[p]);
-        let new = detect_idle_memory_consumers(
-            &h,
-            120_003,
-            &scan(vec![eligible(42, 2000)]),
-            &DetectorConfig::default(),
-        );
+        let new = detect_at(&h, 120_003, &scan(vec![eligible(42, 2000)]));
         assert!(new.is_empty());
         assert_ne!(
             old[0].id,
@@ -917,8 +906,7 @@ mod tests {
             h.record_scan(i * 24_000, &[process(0.0, DEFAULT_MIN_MEMORY_BYTES)]);
         }
         assert_eq!(
-            detect_idle_memory_consumers(&h, 144_000, &rows, &DetectorConfig::default())[0]
-                .confidence,
+            detect_at(&h, 144_000, &rows)[0].confidence,
             Confidence::Medium
         );
     }
@@ -965,114 +953,6 @@ mod tests {
     #[test]
     fn empty_history_yields_no_findings() {
         assert!(detect(&ProcessHistory::new(), &scan(vec![eligible(42, 1)])).is_empty());
-    }
-
-    #[test]
-    fn wrapper_matches_interface_output_over_existing_fixtures() {
-        type Fixture = (
-            &'static str,
-            fn() -> (ProcessHistory, BTreeMap<(u32, u64), ProcessProvenance>, u64),
-        );
-        let cases: Vec<Fixture> = vec![
-            ("eligible", || {
-                (
-                    history(&samples(0.8, DEFAULT_MIN_MEMORY_BYTES)),
-                    scan(vec![eligible(42, 1)]),
-                    120_001,
-                )
-            }),
-            ("protected owner", || {
-                (
-                    history(&samples(0.0, DEFAULT_MIN_MEMORY_BYTES)),
-                    scan(vec![provenance(
-                        42,
-                        1,
-                        Some(0),
-                        ParentContext::NoParent,
-                        "worker",
-                    )]),
-                    120_001,
-                )
-            }),
-            ("missing provenance", || {
-                (
-                    history(&samples(0.0, DEFAULT_MIN_MEMORY_BYTES)),
-                    BTreeMap::new(),
-                    120_001,
-                )
-            }),
-            ("shell ancestor", || {
-                (
-                    history(&samples(0.0, DEFAULT_MIN_MEMORY_BYTES)),
-                    scan(vec![
-                        provenance(
-                            42,
-                            1,
-                            Some(501),
-                            ParentContext::Resolved {
-                                pid: 50,
-                                start_time_secs: 1,
-                            },
-                            "worker",
-                        ),
-                        provenance(50, 1, Some(501), ParentContext::NoParent, "zsh"),
-                    ]),
-                    120_001,
-                )
-            }),
-            ("zero start", || {
-                (
-                    zero_start_history(&samples(0.0, DEFAULT_MIN_MEMORY_BYTES)),
-                    scan(vec![eligible(42, 0)]),
-                    120_001,
-                )
-            }),
-            ("unknown ancestry", || {
-                (
-                    history(&samples(0.0, DEFAULT_MIN_MEMORY_BYTES)),
-                    scan(vec![provenance(
-                        42,
-                        1,
-                        Some(501),
-                        ParentContext::PidOnly(50),
-                        "worker",
-                    )]),
-                    120_001,
-                )
-            }),
-            ("active process", || {
-                let mut s = samples(0.0, DEFAULT_MIN_MEMORY_BYTES);
-                s[3].1 = 12.5;
-                (history(&s), scan(vec![eligible(42, 1)]), 120_001)
-            }),
-            ("multiple identities", || {
-                let mut h = ProcessHistory::new();
-                for (time, cpu, memory) in samples(0.0, DEFAULT_MIN_MEMORY_BYTES) {
-                    let p = process(cpu, memory);
-                    let mut other = p.clone();
-                    other.pid = 43;
-                    h.record_scan(time, &[other, p]);
-                }
-                (h, scan(vec![eligible(43, 1), eligible(42, 1)]), 120_001)
-            }),
-            ("empty history", || {
-                (ProcessHistory::new(), scan(vec![eligible(42, 1)]), 120_001)
-            }),
-        ];
-        for (name, build) in cases {
-            let (h, rows, now) = build();
-            let wrapped = detect_idle_memory_consumers(&h, now, &rows, &DetectorConfig::default());
-            let session = BTreeMap::new();
-            let view = EvaluationView {
-                history: &h,
-                provenance: &rows,
-                session: &session,
-                monitor: eligibility::monitor_identity(&rows),
-                now_ms: now,
-            };
-            let (direct, _) = IdleMemoryDetector.evaluate(&view, &DetectorConfig::default());
-            assert_eq!(wrapped, direct, "{name}");
-        }
     }
 
     use crate::advisory::AttachmentGap;
