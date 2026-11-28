@@ -2,8 +2,8 @@
 //! They do not establish that a process is idle, abandoned, or safe to terminate.
 //! A zero start time is unverifiable, so it is never a candidate. This is advisory
 //! only; ordinary telemetry still displays such a process. The detached verdict
-//! is evaluated from the current scan's evidence across the observation window,
-//! not retained per scan, so `detached_scans` equals the length of that run.
+//! is evaluated from the current scan's evidence across the observation window
+//! and is not retained per scan.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -467,7 +467,6 @@ impl Detector for DetachedContextDetector {
             // attachment retention to verify every scan independently.
             evidence.detachment = Some(DetachmentEvidence {
                 run_scans: run.scans,
-                detached_scans: run.scans,
                 corroborator,
             });
             let signal = match corroborator {
@@ -1077,7 +1076,6 @@ mod tests {
         assert_eq!(finding.observed_at_ms, 302_400);
         let evidence = finding.evidence.detachment.as_ref().unwrap();
         assert_eq!(evidence.run_scans, 61);
-        assert_eq!(evidence.detached_scans, 61);
         assert_eq!(evidence.corroborator, DetachmentCorroborator::Cpu);
         assert!(
             finding

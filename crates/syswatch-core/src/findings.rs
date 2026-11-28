@@ -26,8 +26,6 @@ pub struct FindingEvidence {
 pub struct DetachmentEvidence {
     /// Number of consecutive scans in the qualifying run.
     pub run_scans: usize,
-    /// Number of scans in the run with detached attachment evidence.
-    pub detached_scans: usize,
     /// Signal that corroborated the run beyond detachment itself.
     pub corroborator: DetachmentCorroborator,
 }
@@ -385,12 +383,11 @@ mod tests {
         let mut with_detachment = finding(42, 1_700_000_000, FindingKind::Detached, 300_001);
         with_detachment.evidence.detachment = Some(DetachmentEvidence {
             run_scans: 61,
-            detached_scans: 61,
             corroborator: DetachmentCorroborator::AncestryChain,
         });
         let serialized = serde_json::to_string(&with_detachment).unwrap();
         assert!(serialized.contains(
-            r#""detachment":{"run_scans":61,"detached_scans":61,"corroborator":"ancestry_chain"}"#
+            r#""detachment":{"run_scans":61,"corroborator":"ancestry_chain"}"#
         ));
         assert_eq!(
             serde_json::from_str::<AdvisoryFinding>(&serialized).unwrap(),
