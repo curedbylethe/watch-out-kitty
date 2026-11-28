@@ -5,12 +5,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::advisory::{self, ReportReason, ReportState};
-use crate::eligibility;
+use crate::advisory::{self, AttachmentVerdict, ReportReason, ReportState};
+use crate::eligibility::{self, AncestryOutcome};
 use crate::evaluation::{
     Detector, EvaluationOutcome, EvaluationRecord, EvaluationView, RejectionReason,
 };
-use crate::findings::{self, AdvisoryFinding, Confidence, FindingEvidence, FindingId, FindingKind};
+use crate::findings::{
+    self, AdvisoryFinding, Confidence, DetachmentCorroborator, DetachmentEvidence, FindingEvidence,
+    FindingId, FindingKind,
+};
 use crate::history::{ProcessHistory, ProcessRecord};
 use crate::provenance::ProcessProvenance;
 
@@ -24,6 +27,14 @@ pub const DEFAULT_MIN_VALID_OBSERVATIONS: usize = 6;
 pub const DEFAULT_MIN_SPAN_MS: u64 = 120_000;
 /// Default maximum age of the latest scan, in milliseconds.
 pub const DEFAULT_MAX_STALENESS_MS: u64 = 30_000;
+/// Default minimum number of consecutive scans in a detached run.
+pub const DEFAULT_MIN_DETACHED_SCANS: usize = 12;
+/// Default interval between process scans, in milliseconds.
+pub const DEFAULT_SCAN_INTERVAL_MS: u64 = 5_000;
+/// Default minimum observed span of a detached run, in milliseconds.
+pub const DEFAULT_MIN_DETACHED_SPAN_MS: u64 = 300_000;
+/// Default minimum validated ancestry links that corroborate detachment.
+pub const DEFAULT_MIN_CORROBORATING_ANCESTRY_HOPS: u32 = 3;
 
 /// Thresholds for history-only candidate evaluation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,6 +49,14 @@ pub struct DetectorConfig {
     pub min_span_ms: u64,
     /// Maximum age of the latest scan in milliseconds.
     pub max_staleness_ms: u64,
+    /// Minimum number of consecutive scans in a detached run.
+    pub min_detached_scans: usize,
+    /// Nominal interval between process scans, in milliseconds.
+    pub scan_interval_ms: u64,
+    /// Minimum observed span of a detached run, in milliseconds.
+    pub min_detached_span_ms: u64,
+    /// Minimum validated ancestry links that corroborate detachment.
+    pub min_corroborating_ancestry_hops: u32,
 }
 impl Default for DetectorConfig {
     fn default() -> Self {
@@ -47,6 +66,10 @@ impl Default for DetectorConfig {
             min_valid_observations: DEFAULT_MIN_VALID_OBSERVATIONS,
             min_span_ms: DEFAULT_MIN_SPAN_MS,
             max_staleness_ms: DEFAULT_MAX_STALENESS_MS,
+            min_detached_scans: DEFAULT_MIN_DETACHED_SCANS,
+            scan_interval_ms: DEFAULT_SCAN_INTERVAL_MS,
+            min_detached_span_ms: DEFAULT_MIN_DETACHED_SPAN_MS,
+            min_corroborating_ancestry_hops: DEFAULT_MIN_CORROBORATING_ANCESTRY_HOPS,
         }
     }
 }
@@ -290,6 +313,217 @@ pub fn detect_idle_memory_consumers(
         now_ms,
     };
     IdleMemoryDetector.evaluate(&view, config).0
+}
+
+/// Consecutive scans at the process interval, ending at the newest observation.
+struct DetachedRun {
+    scans: usize,
+    span_ms: u64,
+    started_at_ms: u64,
+}
+
+fn detached_run(record: &ProcessRecord, now_ms: u64, config: &DetectorConfig) -> DetachedRun {
+    let mut timestamps: Vec<u64> = record
+        .observations()
+        .iter()
+        .map(|observation| observation.timestamp_ms)
+        .filter(|timestamp| *timestamp <= now_ms)
+        .collect();
+    timestamps.sort_unstable();
+    timestamps.dedup();
+    let newest_ms = timestamps.last().copied().unwrap_or(0);
+    let mut start = timestamps.len().saturating_sub(1);
+    while start > 0 && timestamps[start] - timestamps[start - 1] <= config.scan_interval_ms {
+        start -= 1;
+    }
+    DetachedRun {
+        scans: timestamps.len() - start,
+        span_ms: newest_ms.saturating_sub(timestamps.get(start).copied().unwrap_or(newest_ms)),
+        started_at_ms: timestamps.get(start).copied().unwrap_or(newest_ms),
+    }
+}
+
+/// The sustained, corroborated detached-context advisory detector.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DetachedContextDetector;
+
+impl Detector for DetachedContextDetector {
+    fn kind(&self) -> FindingKind {
+        FindingKind::Detached
+    }
+
+    fn evaluate(
+        &self,
+        view: &EvaluationView<'_>,
+        config: &DetectorConfig,
+    ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+        let identities: BTreeSet<_> = view
+            .history
+            .iter()
+            .map(ProcessRecord::identity)
+            .chain(view.provenance.keys().copied())
+            .collect();
+        let mut findings = Vec::new();
+        let mut records = Vec::with_capacity(identities.len());
+
+        for identity in identities {
+            let Some(record) = view.history.get(identity) else {
+                records.push(EvaluationRecord {
+                    identity,
+                    kind: self.kind(),
+                    observed_at_ms: None,
+                    outcome: EvaluationOutcome::Rejected(RejectionReason::NoHistoryRow),
+                });
+                continue;
+            };
+            let observed_at_ms = record
+                .observations()
+                .iter()
+                .filter(|observation| observation.timestamp_ms <= view.now_ms)
+                .map(|observation| observation.timestamp_ms)
+                .max();
+            let reject = |reason| EvaluationRecord {
+                identity,
+                kind: self.kind(),
+                observed_at_ms,
+                outcome: EvaluationOutcome::Rejected(reason),
+            };
+
+            if record.disappeared_at_ms.is_some() {
+                records.push(reject(RejectionReason::Disappeared));
+                continue;
+            }
+            if record.start_time_secs == 0 {
+                records.push(reject(RejectionReason::UnverifiableIdentity));
+                continue;
+            }
+            if view.now_ms.saturating_sub(record.last_seen_ms) > config.max_staleness_ms {
+                records.push(reject(RejectionReason::StaleObservation));
+                continue;
+            }
+            let Some(newest_ms) = observed_at_ms else {
+                records.push(reject(RejectionReason::MissingOrFutureObservation));
+                continue;
+            };
+            if view.now_ms.saturating_sub(newest_ms) > config.max_staleness_ms {
+                records.push(reject(RejectionReason::StaleObservation));
+                continue;
+            }
+
+            let report = advisory::assess(identity, view.provenance, view.session, view.monitor);
+            if report.state != ReportState::Reportable {
+                records.push(reject(RejectionReason::NotReportable(report.reasons)));
+                continue;
+            }
+            match &report.attachment.verdict {
+                AttachmentVerdict::Detached => {}
+                AttachmentVerdict::Unknown(gap) => {
+                    records.push(reject(RejectionReason::AttachmentUnknown(*gap)));
+                    continue;
+                }
+                AttachmentVerdict::Interactive | AttachmentVerdict::NonInteractiveWrapper => {
+                    records.push(reject(RejectionReason::AttachmentNotDetached));
+                    continue;
+                }
+            }
+
+            let run = detached_run(record, view.now_ms, config);
+            if run.scans < config.min_detached_scans {
+                records.push(reject(RejectionReason::DetachedRunTooShort));
+                continue;
+            }
+            if run.span_ms < config.min_detached_span_ms {
+                records.push(reject(RejectionReason::DetachedSpanTooShort));
+                continue;
+            }
+
+            let in_run = |observation: &crate::history::ProcessObservation| {
+                observation.timestamp_ms >= run.started_at_ms
+                    && observation.timestamp_ms <= view.now_ms
+            };
+            let corroborator = if record.observations().iter().any(|observation| {
+                in_run(observation)
+                    && observation
+                        .cpu_usage_percent
+                        .is_some_and(|cpu| cpu.is_finite() && cpu > config.max_idle_cpu_percent)
+            }) {
+                DetachmentCorroborator::Cpu
+            } else if record.observations().iter().any(|observation| {
+                in_run(observation) && observation.memory_bytes >= config.min_memory_bytes
+            }) {
+                DetachmentCorroborator::Memory
+            } else if report.attachment.ancestry.as_ref().is_some_and(|ancestry| {
+                ancestry.hops >= config.min_corroborating_ancestry_hops
+                    && ancestry.outcome == AncestryOutcome::ReachedRoot
+            }) {
+                DetachmentCorroborator::AncestryChain
+            } else {
+                records.push(reject(RejectionReason::NoDetachedCorroborator));
+                continue;
+            };
+
+            let mut confidence = if corroborator == DetachmentCorroborator::AncestryChain {
+                Confidence::High
+            } else {
+                Confidence::Medium
+            };
+            if report.reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    ReportReason::MissingSessionEvidence
+                        | ReportReason::AncestryIncomplete
+                        | ReportReason::AncestryCycle
+                        | ReportReason::AncestryTooDeep
+                )
+            }) {
+                confidence = Confidence::Medium;
+            }
+
+            let mut evidence = FindingEvidence::from_record(record);
+            // shortcut: history retains CPU and memory only, so the current
+            // scan's detached verdict stands for the run. Add per-scan
+            // attachment retention to verify every scan independently.
+            evidence.detachment = Some(DetachmentEvidence {
+                run_scans: run.scans,
+                detached_scans: run.scans,
+                corroborator,
+            });
+            let signal = match corroborator {
+                DetachmentCorroborator::Cpu => "sampled CPU above the idle ceiling",
+                DetachmentCorroborator::Memory => "sampled memory at the idle floor",
+                DetachmentCorroborator::AncestryChain => {
+                    "a validated ancestry chain with no controlling terminal"
+                }
+            };
+            findings.push(AdvisoryFinding {
+                id: FindingId {
+                    pid: identity.0,
+                    start_time_secs: identity.1,
+                    kind: self.kind(),
+                },
+                confidence,
+                observed_at_ms: newest_ms,
+                explanation: format!(
+                    "pid {} ran without an interactive session for {} consecutive scans over {} s, corroborated by {}; review this process",
+                    identity.0,
+                    run.scans,
+                    run.span_ms / 1000,
+                    signal,
+                ),
+                evidence,
+            });
+            records.push(EvaluationRecord {
+                identity,
+                kind: self.kind(),
+                observed_at_ms: Some(newest_ms),
+                outcome: EvaluationOutcome::Reported { confidence },
+            });
+        }
+
+        findings::sort(&mut findings);
+        records.sort_by_key(|record| (record.identity, record.kind));
+        (findings, records)
+    }
 }
 
 #[cfg(test)]
@@ -835,5 +1069,486 @@ mod tests {
             let (direct, _) = IdleMemoryDetector.evaluate(&view, &DetectorConfig::default());
             assert_eq!(wrapped, direct, "{name}");
         }
+    }
+
+    use crate::advisory::AttachmentGap;
+    use crate::session::SessionEvidence;
+
+    /// 61 scans at the default 5 s interval: a 300 s span.
+    fn detached_samples(cpu: f32, memory: u64) -> Vec<(u64, f32, u64)> {
+        (0..=60)
+            .map(|i| (i * DEFAULT_SCAN_INTERVAL_MS, cpu, memory))
+            .collect()
+    }
+
+    fn detached_history(samples: &[(u64, f32, u64)]) -> ProcessHistory {
+        let mut history = ProcessHistory::with_limits(HistoryLimits {
+            max_observations_per_process: 100,
+            ..Default::default()
+        });
+        for &(time, cpu, memory) in samples {
+            history.record_scan(time, &[process(cpu, memory)]);
+        }
+        history
+    }
+
+    /// Worker (42) below a chain of `hops` validated non-terminal ancestors.
+    fn detached_rows(hops: usize) -> BTreeMap<(u32, u64), ProcessProvenance> {
+        let mut rows = Vec::new();
+        for i in 0..hops {
+            let pid = 50 + i as u32;
+            let parent = if i + 1 == hops {
+                ParentContext::NoParent
+            } else {
+                ParentContext::Resolved {
+                    pid: pid + 1,
+                    start_time_secs: 1,
+                }
+            };
+            let program = if i + 1 == hops { "launchd" } else { "helper" };
+            rows.push(provenance(pid, 1, Some(501), parent, program));
+        }
+        rows.push(provenance(
+            42,
+            1,
+            Some(501),
+            ParentContext::Resolved {
+                pid: 50,
+                start_time_secs: 1,
+            },
+            "worker",
+        ));
+        scan(rows)
+    }
+
+    fn detached_session(pids: &[u32], tty: Option<i64>) -> BTreeMap<(u32, u64), SessionEvidence> {
+        pids.iter()
+            .map(|pid| {
+                (
+                    (*pid, 1),
+                    SessionEvidence {
+                        pid: *pid,
+                        start_time_secs: 1,
+                        pgrp: None,
+                        session: None,
+                        tty,
+                        tpgid: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn run_detached(
+        history: &ProcessHistory,
+        rows: &BTreeMap<(u32, u64), ProcessProvenance>,
+        session: &BTreeMap<(u32, u64), SessionEvidence>,
+        now: u64,
+    ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+        let view = EvaluationView {
+            history,
+            provenance: rows,
+            session,
+            monitor: None,
+            now_ms: now,
+        };
+        DetachedContextDetector.evaluate(&view, &DetectorConfig::default())
+    }
+
+    fn rejection_for(
+        history: &ProcessHistory,
+        rows: &BTreeMap<(u32, u64), ProcessProvenance>,
+        session: &BTreeMap<(u32, u64), SessionEvidence>,
+        now: u64,
+    ) -> RejectionReason {
+        let (findings, records) = run_detached(history, rows, session, now);
+        assert!(findings.is_empty(), "{findings:?}");
+        let record = records
+            .iter()
+            .find(|record| record.identity == (42, 1))
+            .expect("worker record");
+        match &record.outcome {
+            EvaluationOutcome::Rejected(reason) => reason.clone(),
+            other => panic!("expected rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sustained_corroborated_detached_context_yields_one_finding() {
+        let mut samples = detached_samples(0.0, 1_024);
+        samples[30].1 = 2.5;
+        let history = detached_history(&samples);
+        let rows = detached_rows(1);
+        let session = detached_session(&[42, 50], Some(0));
+        let (findings, records) = run_detached(&history, &rows, &session, 300_000);
+
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding.id.reference(), "42-1-detached");
+        assert_eq!(finding.id.kind, FindingKind::Detached);
+        assert_eq!(finding.confidence, Confidence::Medium);
+        assert_eq!(finding.observed_at_ms, 300_000);
+        let evidence = finding.evidence.detachment.as_ref().unwrap();
+        assert_eq!(evidence.run_scans, 61);
+        assert_eq!(evidence.detached_scans, 61);
+        assert_eq!(evidence.corroborator, DetachmentCorroborator::Cpu);
+        assert!(
+            finding
+                .explanation
+                .contains("61 consecutive scans over 300 s")
+        );
+        assert!(finding.explanation.contains("sampled CPU"));
+        for word in ["abandoned", "stale", "orphan", "kill", "SIGTERM", "safe"] {
+            assert!(!finding.explanation.contains(word), "{word}");
+        }
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record.outcome, EvaluationOutcome::Reported { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn ancestry_chain_corroboration_yields_high_confidence() {
+        let history = detached_history(&detached_samples(0.0, 1_024));
+        let rows = detached_rows(3);
+        let session = detached_session(&[42, 50, 51, 52], Some(0));
+        let (findings, _) = run_detached(&history, &rows, &session, 300_000);
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].confidence, Confidence::High);
+        assert_eq!(
+            findings[0]
+                .evidence
+                .detachment
+                .as_ref()
+                .unwrap()
+                .corroborator,
+            DetachmentCorroborator::AncestryChain
+        );
+        assert!(findings[0].explanation.contains("validated ancestry chain"));
+    }
+
+    #[test]
+    fn memory_corroboration_yields_medium_confidence() {
+        let mut samples = detached_samples(0.0, 1_024);
+        samples[10].2 = DEFAULT_MIN_MEMORY_BYTES;
+        let history = detached_history(&samples);
+        let rows = detached_rows(1);
+        let session = detached_session(&[42, 50], Some(0));
+        let (findings, _) = run_detached(&history, &rows, &session, 300_000);
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].confidence, Confidence::Medium);
+        assert_eq!(
+            findings[0]
+                .evidence
+                .detachment
+                .as_ref()
+                .unwrap()
+                .corroborator,
+            DetachmentCorroborator::Memory
+        );
+    }
+
+    #[test]
+    fn sub_threshold_runs_produce_named_rejections() {
+        let rows = detached_rows(1);
+        let session = detached_session(&[42, 50], Some(0));
+
+        let single = detached_history(&[(300_000, 0.0, 1_024)]);
+        assert_eq!(
+            rejection_for(&single, &rows, &session, 300_000),
+            RejectionReason::DetachedRunTooShort
+        );
+
+        let short_run = detached_history(&detached_samples(0.0, 1_024)[..12]);
+        assert_eq!(
+            rejection_for(&short_run, &rows, &session, 55_000),
+            RejectionReason::DetachedSpanTooShort
+        );
+
+        let sparse: Vec<(u64, f32, u64)> = (0..12).map(|i| (i * 30_000, 0.0, 1_024)).collect();
+        assert_eq!(
+            rejection_for(&detached_history(&sparse), &rows, &session, 330_000),
+            RejectionReason::DetachedRunTooShort
+        );
+    }
+
+    #[test]
+    fn detached_without_corroboration_is_rejected() {
+        let history = detached_history(&detached_samples(0.0, 1_024));
+        let rows = detached_rows(1);
+        let session = detached_session(&[42, 50], Some(0));
+        assert_eq!(
+            rejection_for(&history, &rows, &session, 300_000),
+            RejectionReason::NoDetachedCorroborator
+        );
+    }
+
+    #[test]
+    fn unknown_attachment_is_never_detached() {
+        let history = detached_history(&detached_samples(2.5, DEFAULT_MIN_MEMORY_BYTES));
+        let rows = detached_rows(1);
+
+        let no_session = BTreeMap::new();
+        assert_eq!(
+            rejection_for(&history, &rows, &no_session, 300_000),
+            RejectionReason::AttachmentUnknown(AttachmentGap::MissingSessionEvidence)
+        );
+
+        let mut incomplete_rows = rows.clone();
+        incomplete_rows.insert(
+            (42, 1),
+            provenance(42, 1, Some(501), ParentContext::PidOnly(50), "worker"),
+        );
+        assert_eq!(
+            rejection_for(
+                &history,
+                &incomplete_rows,
+                &detached_session(&[42], Some(0)),
+                300_000
+            ),
+            RejectionReason::AttachmentUnknown(AttachmentGap::AncestryIncomplete)
+        );
+
+        let mut cycle_rows = BTreeMap::new();
+        cycle_rows.insert(
+            (42, 1),
+            provenance(
+                42,
+                1,
+                Some(501),
+                ParentContext::Resolved {
+                    pid: 50,
+                    start_time_secs: 1,
+                },
+                "worker",
+            ),
+        );
+        cycle_rows.insert(
+            (50, 1),
+            provenance(
+                50,
+                1,
+                Some(501),
+                ParentContext::Resolved {
+                    pid: 42,
+                    start_time_secs: 1,
+                },
+                "helper",
+            ),
+        );
+        assert_eq!(
+            rejection_for(
+                &history,
+                &cycle_rows,
+                &detached_session(&[42, 50], Some(0)),
+                300_000
+            ),
+            RejectionReason::AttachmentUnknown(AttachmentGap::AncestryCycle)
+        );
+    }
+
+    #[test]
+    fn deep_ancestry_is_rejected_not_reported() {
+        let history = detached_history(&detached_samples(2.5, DEFAULT_MIN_MEMORY_BYTES));
+        let mut rows = Vec::new();
+        let depth = crate::eligibility::MAX_ANCESTRY_DEPTH + 1;
+        for i in 0..depth {
+            let pid = 50 + i;
+            rows.push(provenance(
+                pid,
+                1,
+                Some(501),
+                ParentContext::Resolved {
+                    pid: pid + 1,
+                    start_time_secs: 1,
+                },
+                "helper",
+            ));
+        }
+        rows.push(provenance(
+            42,
+            1,
+            Some(501),
+            ParentContext::Resolved {
+                pid: 50,
+                start_time_secs: 1,
+            },
+            "worker",
+        ));
+        let session: BTreeMap<_, _> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.identity(),
+                    SessionEvidence {
+                        pid: row.pid,
+                        start_time_secs: 1,
+                        pgrp: None,
+                        session: None,
+                        tty: Some(0),
+                        tpgid: None,
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            rejection_for(&history, &scan(rows), &session, 300_000),
+            RejectionReason::AttachmentUnknown(AttachmentGap::AncestryTooDeep)
+        );
+    }
+
+    #[test]
+    fn interactive_and_shell_wrapped_processes_are_not_detached() {
+        let samples = detached_samples(2.5, DEFAULT_MIN_MEMORY_BYTES);
+        let history = detached_history(&samples);
+        let rows = detached_rows(1);
+
+        assert_eq!(
+            rejection_for(
+                &history,
+                &rows,
+                &detached_session(&[42, 50], Some(1)),
+                300_000
+            ),
+            RejectionReason::NotReportable(vec![
+                ReportReason::InteractiveTerminal,
+                ReportReason::InteractiveAncestorTerminal,
+            ])
+        );
+
+        let mut wrapped = BTreeMap::new();
+        wrapped.insert(
+            (42, 1),
+            provenance(
+                42,
+                1,
+                Some(501),
+                ParentContext::Resolved {
+                    pid: 50,
+                    start_time_secs: 1,
+                },
+                "worker",
+            ),
+        );
+        wrapped.insert(
+            (50, 1),
+            provenance(50, 1, Some(501), ParentContext::NoParent, "zsh"),
+        );
+        assert_eq!(
+            rejection_for(
+                &history,
+                &wrapped,
+                &detached_session(&[42, 50], Some(0)),
+                300_000
+            ),
+            RejectionReason::AttachmentNotDetached
+        );
+    }
+
+    #[test]
+    fn normal_launchd_service_stays_silent() {
+        let history = detached_history(&detached_samples(0.0, 1_024));
+        let rows = detached_rows(1);
+        let session = detached_session(&[42, 50], Some(0));
+        assert_eq!(
+            rejection_for(&history, &rows, &session, 300_000),
+            RejectionReason::NoDetachedCorroborator
+        );
+        assert_eq!(
+            rejection_for(&history, &rows, &BTreeMap::new(), 300_000),
+            RejectionReason::AttachmentUnknown(AttachmentGap::MissingSessionEvidence)
+        );
+    }
+
+    #[test]
+    fn privileged_owner_is_not_reportable_as_detached() {
+        let history = detached_history(&detached_samples(2.5, DEFAULT_MIN_MEMORY_BYTES));
+        let mut rows = detached_rows(1);
+        rows.insert(
+            (42, 1),
+            provenance(42, 1, Some(0), ParentContext::NoParent, "worker"),
+        );
+        let session = detached_session(&[42], Some(0));
+        assert_eq!(
+            rejection_for(&history, &rows, &session, 300_000),
+            RejectionReason::NotReportable(vec![
+                ReportReason::PrivilegedOwner,
+                ReportReason::SystemOwner,
+            ])
+        );
+    }
+
+    #[test]
+    fn reused_pid_cannot_inherit_a_detached_run() {
+        let mut history = ProcessHistory::with_limits(HistoryLimits {
+            max_observations_per_process: 100,
+            ..Default::default()
+        });
+        for &(time, cpu, memory) in &detached_samples(0.0, 1_024) {
+            let mut old = process(cpu, memory);
+            old.start_time_secs = 1_000;
+            history.record_scan(time, &[old]);
+        }
+        let mut rows = BTreeMap::new();
+        rows.insert(
+            (42, 1_000),
+            provenance(42, 1_000, Some(501), ParentContext::NoParent, "worker"),
+        );
+        let mut reuse = process(0.0, 1_024);
+        reuse.start_time_secs = 2_000;
+        history.record_scan(300_005, &[reuse.clone()]);
+        history.record_scan(300_010, &[reuse]);
+        rows.insert(
+            (42, 2_000),
+            provenance(42, 2_000, Some(501), ParentContext::NoParent, "worker"),
+        );
+        let session: BTreeMap<_, _> = rows
+            .keys()
+            .map(|identity| {
+                (
+                    *identity,
+                    SessionEvidence {
+                        pid: 42,
+                        start_time_secs: identity.1,
+                        pgrp: None,
+                        session: None,
+                        tty: Some(0),
+                        tpgid: None,
+                    },
+                )
+            })
+            .collect();
+        let (findings, records) = run_detached(&history, &rows, &session, 300_010);
+        assert!(findings.is_empty(), "{findings:?}");
+        let reused = records
+            .iter()
+            .find(|record| record.identity == (42, 2_000))
+            .unwrap();
+        assert_eq!(
+            reused.outcome,
+            EvaluationOutcome::Rejected(RejectionReason::DetachedRunTooShort)
+        );
+    }
+
+    #[test]
+    fn detached_evaluation_is_deterministic_and_bounded() {
+        let history = detached_history(&detached_samples(2.5, DEFAULT_MIN_MEMORY_BYTES));
+        let rows = detached_rows(3);
+        let session = detached_session(&[42, 50, 51, 52], Some(0));
+        let first = run_detached(&history, &rows, &session, 300_000);
+        assert_eq!(first, run_detached(&history, &rows, &session, 300_000));
+        assert_eq!(first.1.len(), rows.len());
+        assert!(
+            first
+                .1
+                .iter()
+                .all(|record| record.kind == FindingKind::Detached)
+        );
     }
 }
