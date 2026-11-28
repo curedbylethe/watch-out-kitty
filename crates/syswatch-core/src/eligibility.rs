@@ -6,6 +6,10 @@
 //!
 //! A zero start time is not a verifiable identity, so it is always `Unknown`.
 //! A matching PID or program label does not make an identity verifiable.
+//!
+//! This assessment governs the action path only. Read-only reporting uses
+//! [`crate::advisory::assess`], which suppresses on positive interaction
+//! evidence rather than on missing metadata.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -105,6 +109,56 @@ pub struct Ancestry {
     pub outcome: AncestryOutcome,
 }
 
+/// Validated ancestors in walking order and the walk's stopping condition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AncestryWalk {
+    /// Validated ancestor identities, nearest first.
+    pub(crate) ancestors: Vec<(u32, u64)>,
+    /// Length and stopping condition of the same walk.
+    pub(crate) ancestry: Ancestry,
+}
+
+/// Walks validated parent identities from one identity in one scan.
+pub(crate) fn walk_ancestry(
+    identity: (u32, u64),
+    scan: &BTreeMap<(u32, u64), ProcessProvenance>,
+) -> Option<AncestryWalk> {
+    let process = scan.get(&identity)?;
+    let mut visited = BTreeSet::from([identity]);
+    let mut ancestors = Vec::new();
+    let mut current = process;
+    let mut hops = 0;
+    let outcome = loop {
+        match current.parent {
+            ParentContext::NoParent => break AncestryOutcome::ReachedRoot,
+            ParentContext::PidOnly(pid) => break AncestryOutcome::UnvalidatedParent { pid },
+            ParentContext::Resolved {
+                pid,
+                start_time_secs,
+            } => {
+                let parent = (pid, start_time_secs);
+                if visited.contains(&parent) {
+                    break AncestryOutcome::Cycle { identity: parent };
+                }
+                if hops == MAX_ANCESTRY_DEPTH {
+                    break AncestryOutcome::DepthExceeded;
+                }
+                let Some(row) = scan.get(&parent) else {
+                    break AncestryOutcome::MissingAncestor { identity: parent };
+                };
+                visited.insert(parent);
+                ancestors.push(parent);
+                hops += 1;
+                current = row;
+            }
+        }
+    };
+    Some(AncestryWalk {
+        ancestors,
+        ancestry: Ancestry { hops, outcome },
+    })
+}
+
 /// Positive terminal evidence from the process itself or a validated ancestor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalAssociation {
@@ -168,35 +222,18 @@ pub fn assess(
     }
 
     let owner_uid = process.owner_uid;
-    let mut visited = BTreeSet::from([identity]);
-    let mut ancestors = Vec::new();
-    let mut current = process;
-    let mut hops = 0;
-    let outcome = loop {
-        match current.parent {
-            ParentContext::NoParent => break AncestryOutcome::ReachedRoot,
-            ParentContext::PidOnly(pid) => break AncestryOutcome::UnvalidatedParent { pid },
-            ParentContext::Resolved {
-                pid,
-                start_time_secs,
-            } => {
-                let parent = (pid, start_time_secs);
-                if visited.contains(&parent) {
-                    break AncestryOutcome::Cycle { identity: parent };
-                }
-                if hops == MAX_ANCESTRY_DEPTH {
-                    break AncestryOutcome::DepthExceeded;
-                }
-                let Some(row) = scan.get(&parent) else {
-                    break AncestryOutcome::MissingAncestor { identity: parent };
-                };
-                visited.insert(parent);
-                ancestors.push(parent);
-                hops += 1;
-                current = row;
-            }
-        }
+    let Some(walk) = walk_ancestry(identity, scan) else {
+        return EligibilityAssessment {
+            identity,
+            state: EligibilityState::Unknown,
+            reasons: vec![EligibilityReason::ProvenanceUnavailable],
+            owner_uid,
+            ancestry: None,
+            terminal: TerminalAssociation::NotObserved,
+        };
     };
+    let ancestors = walk.ancestors;
+    let ancestry = walk.ancestry;
 
     let own_terminal = process
         .program
@@ -220,7 +257,6 @@ pub fn assess(
     let terminal = own_terminal
         .or(ancestor_terminal)
         .unwrap_or(TerminalAssociation::NotObserved);
-    let ancestry = Ancestry { hops, outcome };
 
     let mut reasons = Vec::new();
     if monitor == Some(identity) {
@@ -280,7 +316,7 @@ pub fn assess(
 }
 
 /// Returns whether a program label names a known terminal, shell, or multiplexer.
-fn is_terminal_program(program: &str) -> bool {
+pub(crate) fn is_terminal_program(program: &str) -> bool {
     TERMINAL_PROGRAMS
         .iter()
         .any(|known| program.trim_start_matches('-').eq_ignore_ascii_case(known))
