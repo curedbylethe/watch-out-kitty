@@ -157,6 +157,7 @@ mod tests {
                 provenance: Default::default(),
                 session_evidence: Default::default(),
                 monitor: None,
+                report: Default::default(),
                 evaluations: Vec::new(),
             }
         }

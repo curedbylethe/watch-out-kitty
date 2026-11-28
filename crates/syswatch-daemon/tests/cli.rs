@@ -523,6 +523,7 @@ fn explain_and_dismiss_work_against_a_live_daemon() {
                 confidence: finding.confidence,
             },
         }],
+        report: std::collections::BTreeMap::new(),
     };
     let latest = Arc::new(Mutex::new(LatestSnapshot::default()));
     latest.lock().unwrap().set_processes(scan);
