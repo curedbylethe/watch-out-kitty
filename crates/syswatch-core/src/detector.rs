@@ -3,12 +3,15 @@
 //! A zero start time is unverifiable, so it is never a candidate. This is advisory
 //! only; ordinary telemetry still displays such a process.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::advisory::{self, ReportReason, ReportState};
 use crate::eligibility;
+use crate::evaluation::{
+    Detector, EvaluationOutcome, EvaluationRecord, EvaluationView, RejectionReason,
+};
 use crate::findings::{self, AdvisoryFinding, Confidence, FindingEvidence, FindingId, FindingKind};
-use crate::history::ProcessHistory;
+use crate::history::{ProcessHistory, ProcessRecord};
 use crate::provenance::ProcessProvenance;
 
 /// Default minimum memory, in bytes (256 MiB).
@@ -63,6 +66,81 @@ pub struct IdleMemoryCandidate {
     /// Span of valid CPU samples in milliseconds.
     pub span_ms: u64,
 }
+/// Evaluates one history row and names the check that rejected it.
+fn candidate_from_record(
+    record: &ProcessRecord,
+    now_ms: u64,
+    config: &DetectorConfig,
+) -> Result<IdleMemoryCandidate, RejectionReason> {
+    if config.min_valid_observations < 2 {
+        return Err(RejectionReason::TooFewValidSamples);
+    }
+    if config.min_span_ms == 0 {
+        return Err(RejectionReason::SpanTooShort);
+    }
+    if record.disappeared_at_ms.is_some() {
+        return Err(RejectionReason::Disappeared);
+    }
+    if record.start_time_secs == 0 {
+        return Err(RejectionReason::UnverifiableIdentity);
+    }
+    if now_ms.saturating_sub(record.last_seen_ms) > config.max_staleness_ms {
+        return Err(RejectionReason::StaleObservation);
+    }
+    let observations: Vec<_> = record
+        .observations()
+        .iter()
+        .filter(|o| o.timestamp_ms <= now_ms)
+        .collect();
+    let latest = observations
+        .iter()
+        .max_by_key(|o| o.timestamp_ms)
+        .ok_or(RejectionReason::MissingOrFutureObservation)?;
+    if now_ms.saturating_sub(latest.timestamp_ms) > config.max_staleness_ms {
+        return Err(RejectionReason::StaleObservation);
+    }
+    let latest_memory = latest.memory_bytes;
+    let mut idle = Vec::new();
+    for observation in observations {
+        if let Some(cpu) = observation.cpu_usage_percent {
+            if !cpu.is_finite()
+                || cpu
+                    .partial_cmp(&config.max_idle_cpu_percent)
+                    .is_none_or(|order| order.is_gt())
+            {
+                return Err(RejectionReason::CpuAboveIdleCeiling);
+            }
+            idle.push((observation.timestamp_ms, cpu));
+        }
+    }
+    if idle.len() < config.min_valid_observations {
+        return Err(RejectionReason::TooFewValidSamples);
+    }
+    if latest_memory < config.min_memory_bytes {
+        return Err(RejectionReason::MemoryBelowFloor);
+    }
+    idle.sort_by_key(|sample| sample.0);
+    let newest = idle.last().expect("sample count checked");
+    if now_ms.saturating_sub(newest.0) > config.max_staleness_ms {
+        return Err(RejectionReason::StaleObservation);
+    }
+    let span_ms = newest.0.saturating_sub(idle[0].0);
+    if span_ms < config.min_span_ms {
+        return Err(RejectionReason::SpanTooShort);
+    }
+    Ok(IdleMemoryCandidate {
+        identity: record.identity(),
+        observed_at_ms: newest.0,
+        latest_memory_bytes: latest_memory,
+        max_idle_cpu_percent: idle
+            .iter()
+            .map(|sample| sample.1)
+            .fold(f32::NEG_INFINITY, f32::max),
+        valid_samples: idle.len(),
+        span_ms,
+    })
+}
+
 /// Returns candidates based only on retained observations and thresholds.
 ///
 /// Records with a zero start time are skipped: that identity is unverifiable.
@@ -71,71 +149,125 @@ pub fn idle_memory_candidates(
     now_ms: u64,
     config: &DetectorConfig,
 ) -> Vec<IdleMemoryCandidate> {
-    if config.min_valid_observations < 2 || config.min_span_ms == 0 {
-        return vec![];
+    history
+        .iter()
+        .filter_map(|record| candidate_from_record(record, now_ms, config).ok())
+        .collect()
+}
+
+/// The idle-memory advisory detector.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IdleMemoryDetector;
+
+impl Detector for IdleMemoryDetector {
+    fn kind(&self) -> FindingKind {
+        FindingKind::Memory
     }
-    let mut candidates = Vec::new();
-    for record in history.iter() {
-        if record.disappeared_at_ms.is_some()
-            || record.start_time_secs == 0
-            || now_ms.saturating_sub(record.last_seen_ms) > config.max_staleness_ms
-        {
-            continue;
-        }
-        let observations: Vec<_> = record
-            .observations()
+
+    fn evaluate(
+        &self,
+        view: &EvaluationView<'_>,
+        config: &DetectorConfig,
+    ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+        let identities: BTreeSet<_> = view
+            .history
             .iter()
-            .filter(|o| o.timestamp_ms <= now_ms)
+            .map(ProcessRecord::identity)
+            .chain(view.provenance.keys().copied())
             .collect();
-        let Some(latest) = observations.iter().max_by_key(|o| o.timestamp_ms) else {
-            continue;
-        };
-        if now_ms.saturating_sub(latest.timestamp_ms) > config.max_staleness_ms {
-            continue;
-        }
-        let latest_memory = latest.memory_bytes;
-        let mut idle = Vec::new();
-        let mut busy = false;
-        for observation in observations {
-            if let Some(cpu) = observation.cpu_usage_percent {
-                if !cpu.is_finite()
-                    || cpu
-                        .partial_cmp(&config.max_idle_cpu_percent)
-                        .is_none_or(|order| order.is_gt())
-                {
-                    busy = true;
-                    break;
+        let mut findings = Vec::new();
+        let mut records = Vec::with_capacity(identities.len());
+
+        for identity in identities {
+            let Some(record) = view.history.get(identity) else {
+                records.push(EvaluationRecord {
+                    identity,
+                    kind: self.kind(),
+                    observed_at_ms: None,
+                    outcome: EvaluationOutcome::Rejected(RejectionReason::NoHistoryRow),
+                });
+                continue;
+            };
+            let candidate = match candidate_from_record(record, view.now_ms, config) {
+                Ok(candidate) => candidate,
+                Err(reason) => {
+                    let observed_at_ms = record
+                        .observations()
+                        .iter()
+                        .filter(|observation| observation.timestamp_ms <= view.now_ms)
+                        .map(|observation| observation.timestamp_ms)
+                        .max();
+                    records.push(EvaluationRecord {
+                        identity,
+                        kind: self.kind(),
+                        observed_at_ms,
+                        outcome: EvaluationOutcome::Rejected(reason),
+                    });
+                    continue;
                 }
-                idle.push((observation.timestamp_ms, cpu));
+            };
+            let report = advisory::assess(identity, view.provenance, view.session, view.monitor);
+            if report.state != ReportState::Reportable {
+                records.push(EvaluationRecord {
+                    identity,
+                    kind: self.kind(),
+                    observed_at_ms: Some(candidate.observed_at_ms),
+                    outcome: EvaluationOutcome::Rejected(RejectionReason::NotReportable(
+                        report.reasons,
+                    )),
+                });
+                continue;
             }
+            let evidence = FindingEvidence::from_record(record);
+            let mut confidence = if evidence
+                .cpu
+                .as_ref()
+                .is_some_and(|cpu| cpu.valid_samples == evidence.sample_count)
+            {
+                Confidence::High
+            } else {
+                Confidence::Medium
+            };
+            if report.reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    ReportReason::MissingSessionEvidence
+                        | ReportReason::AncestryIncomplete
+                        | ReportReason::AncestryCycle
+                        | ReportReason::AncestryTooDeep
+                )
+            }) {
+                confidence = Confidence::Medium;
+            }
+            findings.push(AdvisoryFinding {
+                id: FindingId {
+                    pid: identity.0,
+                    start_time_secs: identity.1,
+                    kind: self.kind(),
+                },
+                confidence,
+                observed_at_ms: candidate.observed_at_ms,
+                explanation: format!(
+                    "pid {} held {} MiB of memory while using at most {:.1}% CPU across {} samples over {} s; review this process",
+                    identity.0,
+                    candidate.latest_memory_bytes / 1_048_576,
+                    candidate.max_idle_cpu_percent,
+                    candidate.valid_samples,
+                    candidate.span_ms / 1000,
+                ),
+                evidence,
+            });
+            records.push(EvaluationRecord {
+                identity,
+                kind: self.kind(),
+                observed_at_ms: Some(candidate.observed_at_ms),
+                outcome: EvaluationOutcome::Reported { confidence },
+            });
         }
-        if busy
-            || idle.len() < config.min_valid_observations
-            || latest_memory < config.min_memory_bytes
-        {
-            continue;
-        }
-        idle.sort_by_key(|sample| sample.0);
-        if now_ms.saturating_sub(idle.last().unwrap().0) > config.max_staleness_ms {
-            continue;
-        }
-        let span_ms = idle.last().unwrap().0.saturating_sub(idle[0].0);
-        if span_ms < config.min_span_ms {
-            continue;
-        }
-        candidates.push(IdleMemoryCandidate {
-            identity: record.identity(),
-            observed_at_ms: idle.last().unwrap().0,
-            latest_memory_bytes: latest_memory,
-            max_idle_cpu_percent: idle
-                .iter()
-                .map(|sample| sample.1)
-                .fold(f32::NEG_INFINITY, f32::max),
-            valid_samples: idle.len(),
-            span_ms,
-        });
+        findings::sort(&mut findings);
+        records.sort_by_key(|record| (record.identity, record.kind));
+        (findings, records)
     }
-    candidates
 }
 
 /// Returns advisory findings for eligible possible idle memory consumers.
@@ -147,61 +279,17 @@ pub fn detect_idle_memory_consumers(
     provenance: &BTreeMap<(u32, u64), ProcessProvenance>,
     config: &DetectorConfig,
 ) -> Vec<AdvisoryFinding> {
-    let monitor = eligibility::monitor_identity(provenance);
-    let mut findings = Vec::new();
     // shortcut: this signature has no session map, so every report carries
     // MissingSessionEvidence; stage 05 passes the scan's map and restores High.
     let session = BTreeMap::new();
-    for candidate in idle_memory_candidates(history, now_ms, config) {
-        let report = advisory::assess(candidate.identity, provenance, &session, monitor);
-        if report.state != ReportState::Reportable {
-            continue;
-        }
-        let Some(record) = history.get(candidate.identity) else {
-            continue;
-        };
-        let evidence = FindingEvidence::from_record(record);
-        let mut confidence = if evidence
-            .cpu
-            .as_ref()
-            .is_some_and(|cpu| cpu.valid_samples == evidence.sample_count)
-        {
-            Confidence::High
-        } else {
-            Confidence::Medium
-        };
-        if report.reasons.iter().any(|reason| {
-            matches!(
-                reason,
-                ReportReason::MissingSessionEvidence
-                    | ReportReason::AncestryIncomplete
-                    | ReportReason::AncestryCycle
-                    | ReportReason::AncestryTooDeep
-            )
-        }) {
-            confidence = Confidence::Medium;
-        }
-        findings.push(AdvisoryFinding {
-            id: FindingId {
-                pid: candidate.identity.0,
-                start_time_secs: candidate.identity.1,
-                kind: FindingKind::Memory,
-            },
-            confidence,
-            observed_at_ms: candidate.observed_at_ms,
-            explanation: format!(
-                "pid {} held {} MiB of memory while using at most {:.1}% CPU across {} samples over {} s; review this process",
-                candidate.identity.0,
-                candidate.latest_memory_bytes / 1_048_576,
-                candidate.max_idle_cpu_percent,
-                candidate.valid_samples,
-                candidate.span_ms / 1000,
-            ),
-            evidence,
-        });
-    }
-    findings::sort(&mut findings);
-    findings
+    let view = EvaluationView {
+        history,
+        provenance,
+        session: &session,
+        monitor: eligibility::monitor_identity(provenance),
+        now_ms,
+    };
+    IdleMemoryDetector.evaluate(&view, config).0
 }
 
 #[cfg(test)]
@@ -639,5 +727,113 @@ mod tests {
     #[test]
     fn empty_history_yields_no_findings() {
         assert!(detect(&ProcessHistory::new(), &scan(vec![eligible(42, 1)])).is_empty());
+    }
+
+    #[test]
+    fn wrapper_matches_interface_output_over_existing_fixtures() {
+        type Fixture = (
+            &'static str,
+            fn() -> (ProcessHistory, BTreeMap<(u32, u64), ProcessProvenance>, u64),
+        );
+        let cases: Vec<Fixture> = vec![
+            ("eligible", || {
+                (
+                    history(&samples(0.8, DEFAULT_MIN_MEMORY_BYTES)),
+                    scan(vec![eligible(42, 1)]),
+                    120_001,
+                )
+            }),
+            ("protected owner", || {
+                (
+                    history(&samples(0.0, DEFAULT_MIN_MEMORY_BYTES)),
+                    scan(vec![provenance(
+                        42,
+                        1,
+                        Some(0),
+                        ParentContext::NoParent,
+                        "worker",
+                    )]),
+                    120_001,
+                )
+            }),
+            ("missing provenance", || {
+                (
+                    history(&samples(0.0, DEFAULT_MIN_MEMORY_BYTES)),
+                    BTreeMap::new(),
+                    120_001,
+                )
+            }),
+            ("shell ancestor", || {
+                (
+                    history(&samples(0.0, DEFAULT_MIN_MEMORY_BYTES)),
+                    scan(vec![
+                        provenance(
+                            42,
+                            1,
+                            Some(501),
+                            ParentContext::Resolved {
+                                pid: 50,
+                                start_time_secs: 1,
+                            },
+                            "worker",
+                        ),
+                        provenance(50, 1, Some(501), ParentContext::NoParent, "zsh"),
+                    ]),
+                    120_001,
+                )
+            }),
+            ("zero start", || {
+                (
+                    zero_start_history(&samples(0.0, DEFAULT_MIN_MEMORY_BYTES)),
+                    scan(vec![eligible(42, 0)]),
+                    120_001,
+                )
+            }),
+            ("unknown ancestry", || {
+                (
+                    history(&samples(0.0, DEFAULT_MIN_MEMORY_BYTES)),
+                    scan(vec![provenance(
+                        42,
+                        1,
+                        Some(501),
+                        ParentContext::PidOnly(50),
+                        "worker",
+                    )]),
+                    120_001,
+                )
+            }),
+            ("active process", || {
+                let mut s = samples(0.0, DEFAULT_MIN_MEMORY_BYTES);
+                s[3].1 = 12.5;
+                (history(&s), scan(vec![eligible(42, 1)]), 120_001)
+            }),
+            ("multiple identities", || {
+                let mut h = ProcessHistory::new();
+                for (time, cpu, memory) in samples(0.0, DEFAULT_MIN_MEMORY_BYTES) {
+                    let p = process(cpu, memory);
+                    let mut other = p.clone();
+                    other.pid = 43;
+                    h.record_scan(time, &[other, p]);
+                }
+                (h, scan(vec![eligible(43, 1), eligible(42, 1)]), 120_001)
+            }),
+            ("empty history", || {
+                (ProcessHistory::new(), scan(vec![eligible(42, 1)]), 120_001)
+            }),
+        ];
+        for (name, build) in cases {
+            let (h, rows, now) = build();
+            let wrapped = detect_idle_memory_consumers(&h, now, &rows, &DetectorConfig::default());
+            let session = BTreeMap::new();
+            let view = EvaluationView {
+                history: &h,
+                provenance: &rows,
+                session: &session,
+                monitor: eligibility::monitor_identity(&rows),
+                now_ms: now,
+            };
+            let (direct, _) = IdleMemoryDetector.evaluate(&view, &DetectorConfig::default());
+            assert_eq!(wrapped, direct, "{name}");
+        }
     }
 }
