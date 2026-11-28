@@ -236,6 +236,7 @@ fn seeded_scan(findings: Vec<AdvisoryFinding>) -> ProcessScan {
         session_evidence: std::collections::BTreeMap::new(),
         monitor: Some((999_999, 999_999)),
         evaluations,
+        report: std::collections::BTreeMap::new(),
     }
 }
 

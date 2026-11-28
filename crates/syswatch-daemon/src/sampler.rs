@@ -22,6 +22,9 @@ pub struct ProcessScan {
     /// One evaluation per process and detector from this scan. Never serialized
     /// directly; only the explanation view crosses the socket.
     pub evaluations: Vec<syswatch_core::EvaluationRecord>,
+    /// Report assessment per scanned identity. Daemon-local: never serialized.
+    /// Empty until the observation window is ready, like `suggestions`.
+    pub report: BTreeMap<(u32, u64), syswatch_core::advisory::ReportAssessment>,
 }
 
 pub trait Sampler {
@@ -72,6 +75,7 @@ impl Sampler for LiveSampler {
         let monitor = monitor_identity(&provenance);
         let mut evaluations = Vec::new();
         let mut suggestions = None;
+        let mut report = BTreeMap::new();
         if suggestions_ready(
             started_at_ms,
             observed_at_ms,
@@ -98,6 +102,21 @@ impl Sampler for LiveSampler {
                 processes_updated_at_ms: observed_at_ms,
                 findings,
             });
+            report = processes
+                .iter()
+                .map(|process| {
+                    let identity = process.identity();
+                    (
+                        identity,
+                        syswatch_core::advisory::assess(
+                            identity,
+                            &provenance,
+                            &session_evidence,
+                            monitor,
+                        ),
+                    )
+                })
+                .collect();
         }
         ProcessScan {
             processes,
@@ -107,6 +126,7 @@ impl Sampler for LiveSampler {
             session_evidence,
             monitor,
             evaluations,
+            report,
         }
     }
 }
@@ -123,13 +143,9 @@ mod tests {
 
     #[test]
     fn suggestions_are_unavailable_before_the_observation_window() {
-        assert!(
-            LiveSampler::new()
-                .unwrap()
-                .refresh_processes()
-                .suggestions
-                .is_none()
-        );
+        let scan = LiveSampler::new().unwrap().refresh_processes();
+        assert!(scan.suggestions.is_none());
+        assert!(scan.report.is_empty());
     }
 
     #[test]
@@ -196,5 +212,6 @@ mod tests {
                 .iter()
                 .any(|record| record.kind == FindingKind::Detached)
         );
+        assert_eq!(scan.report.len(), scan.processes.len());
     }
 }

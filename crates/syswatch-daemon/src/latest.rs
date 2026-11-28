@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use syswatch_core::advisory::ReportState;
-use syswatch_core::evaluation::{EvaluationOutcome, RejectionReason};
 use syswatch_core::explain::{
     DetectorEvaluation, Disposition, Explanation, ExplanationQuery, ReportVerdict, Resolution,
 };
@@ -49,13 +48,14 @@ impl LatestSnapshot {
         self.aggregate = Some(aggregate);
     }
     pub fn set_processes(&mut self, processes: ProcessScan) {
-        // One record per process per detector, and two detectors today.
-        self.evaluations = processes
-            .evaluations
-            .iter()
-            .take(HistoryLimits::default().max_processes * 2)
-            .cloned()
-            .collect();
+        // One record per process per detector, and two detectors today. Sort by
+        // identity first: the sampler appends detector-major, so a plain prefix
+        // of the cap would keep the first detector only for later identities.
+        self.evaluations = processes.evaluations.clone();
+        self.evaluations
+            .sort_by_key(|record| (record.identity, record.kind));
+        self.evaluations
+            .truncate(HistoryLimits::default().max_processes * 2);
         self.refresh_dismissal();
         self.dismissed
             .retain_observed(processes.processes.iter().map(|process| process.identity()));
@@ -90,9 +90,11 @@ impl LatestSnapshot {
 
     /// Builds an explanation from the cached tick only. No sampling, no
     /// re-evaluation and no eligibility assessment happens on the request path.
-    /// Returns `None` until a process tick has completed.
+    /// Returns `None` until the observation window has cached a report
+    /// assessment; before that there is nothing truthful to explain.
     pub fn explanation(&self, pid: u32, start_time_secs: Option<u64>) -> Option<Explanation> {
         let scan = self.processes.as_ref()?;
+        scan.suggestions.as_ref()?;
         let candidates: Vec<u64> = scan
             .processes
             .iter()
@@ -132,21 +134,15 @@ impl LatestSnapshot {
         } = &resolution
         {
             let identity = (pid, *start);
+            if let Some(assessment) = scan.report.get(&identity) {
+                state = assessment.state;
+                reasons = assessment.reasons.clone();
+            }
             for record in self
                 .evaluations
                 .iter()
                 .filter(|record| record.identity == identity)
             {
-                if let EvaluationOutcome::Rejected(RejectionReason::NotReportable(found)) =
-                    &record.outcome
-                {
-                    state = ReportState::Suppressed;
-                    for reason in found {
-                        if !reasons.contains(reason) {
-                            reasons.push(*reason);
-                        }
-                    }
-                }
                 evaluations.push(DetectorEvaluation {
                     kind: record.kind,
                     outcome: record.outcome.clone(),
@@ -278,7 +274,12 @@ fn is_dismissed(dismissed: Option<Version>, notice: &UpdateNotice) -> bool {
 mod tests {
     use super::{Cached, LatestSnapshot};
     use crate::sampler::ProcessScan;
+    use syswatch_core::advisory::{
+        AttachmentEvidence, AttachmentGap, AttachmentVerdict, ReportAssessment, ReportReason,
+        ReportState,
+    };
     use syswatch_core::explain::{Disposition, Resolution};
+    use syswatch_core::session::TerminalEvidence;
     use syswatch_core::{
         AdvisoryFinding, AggregateSnapshot, AlertReason, Confidence, DEFAULT_ALERT_COOLDOWN_MS,
         EvaluationOutcome, EvaluationRecord, FindingEvidence, FindingId, FindingKind,
@@ -325,6 +326,7 @@ mod tests {
             provenance: Default::default(),
             session_evidence: Default::default(),
             monitor: None,
+            report: Default::default(),
             evaluations: Vec::new(),
         });
         let cached = latest.cached();
@@ -343,6 +345,7 @@ mod tests {
             provenance: Default::default(),
             session_evidence: Default::default(),
             monitor: None,
+            report: Default::default(),
             evaluations: Vec::new(),
         });
         let snapshot = latest.snapshot().unwrap();
@@ -401,6 +404,7 @@ mod tests {
             provenance: Default::default(),
             session_evidence: Default::default(),
             monitor: None,
+            report: Default::default(),
             evaluations: Vec::new(),
         }
     }
@@ -426,6 +430,37 @@ mod tests {
         scan
     }
 
+    /// Replaces the scan's cached report assessments.
+    fn with_report(mut scan: ProcessScan, report: Vec<ReportAssessment>) -> ProcessScan {
+        scan.report = report
+            .into_iter()
+            .map(|assessment| (assessment.identity, assessment))
+            .collect();
+        scan
+    }
+
+    fn assessment(
+        pid: u32,
+        start_time_secs: u64,
+        state: ReportState,
+        reasons: Vec<ReportReason>,
+    ) -> ReportAssessment {
+        ReportAssessment {
+            identity: (pid, start_time_secs),
+            state,
+            reasons,
+            attachment: AttachmentEvidence {
+                identity: (pid, start_time_secs),
+                verdict: AttachmentVerdict::Unknown(AttachmentGap::MissingSessionEvidence),
+                own_program: None,
+                terminal: TerminalEvidence::Unknown,
+                terminal_ancestor: None,
+                ancestry: None,
+            },
+            owner_uid: None,
+        }
+    }
+
     fn reported_record(id: FindingId) -> EvaluationRecord {
         EvaluationRecord {
             identity: id.identity(),
@@ -440,31 +475,89 @@ mod tests {
     #[test]
     fn cached_evaluation_records_are_bounded_per_process_and_detector() {
         let limit = HistoryLimits::default().max_processes;
-        // Detector-major order, as the sampler produces it: both kinds for every
-        // process must survive the cap, so the second detector is not truncated.
-        let records = (0..limit as u32)
-            .flat_map(|pid| {
-                [FindingKind::Cpu, FindingKind::Memory].map(|kind| EvaluationRecord {
-                    identity: (pid, 1),
-                    kind,
-                    observed_at_ms: Some(20),
-                    outcome: EvaluationOutcome::Rejected(
-                        syswatch_core::RejectionReason::NoHistoryRow,
-                    ),
-                })
-            })
+        let rejected = |identity| EvaluationRecord {
+            identity,
+            kind: FindingKind::Memory,
+            observed_at_ms: Some(20),
+            outcome: EvaluationOutcome::Rejected(syswatch_core::RejectionReason::NoHistoryRow),
+        };
+        // Detector-major order, as the sampler produces it: every memory record
+        // is appended before the first detached record. A plain prefix of the
+        // cap would keep memory records only for the later identities.
+        let mut records: Vec<EvaluationRecord> = (0..=limit as u32)
+            .map(|pid| rejected((pid, 1)))
             .collect();
+        records.extend((0..=limit as u32).map(|pid| EvaluationRecord {
+            kind: FindingKind::Detached,
+            ..rejected((pid, 1))
+        }));
         let mut latest = LatestSnapshot::default();
         latest.set_processes(scan_with_evaluations(vec![], vec![], records));
         assert_eq!(latest.evaluations.len(), limit * 2);
         assert!(latest.evaluations.iter().any(|record| {
-            record.identity == ((limit - 1) as u32, 1) && record.kind == FindingKind::Memory
+            record.identity == ((limit - 1) as u32, 1) && record.kind == FindingKind::Detached
         }));
+        assert!(
+            !latest
+                .evaluations
+                .iter()
+                .any(|record| record.identity == (limit as u32, 1))
+        );
     }
 
     #[test]
     fn explanation_is_unavailable_before_the_first_process_tick() {
         assert!(LatestSnapshot::default().explanation(42, None).is_none());
+    }
+
+    #[test]
+    fn explanation_is_unavailable_before_the_observation_window() {
+        let mut latest = LatestSnapshot::default();
+        latest.set_processes(crate::sampler::ProcessScan {
+            processes: vec![process(42, 1)],
+            observed_at_ms: 20,
+            suggestions: None,
+            provenance: Default::default(),
+            session_evidence: Default::default(),
+            monitor: None,
+            evaluations: Vec::new(),
+            report: Default::default(),
+        });
+        assert!(latest.explanation(42, None).is_none());
+    }
+
+    #[test]
+    fn explanation_reports_the_cached_assessment_verdict_and_reasons() {
+        let mut latest = LatestSnapshot::default();
+        latest.set_processes(with_report(
+            scan_at(20, vec![process(42, 1), process(43, 1)], vec![]),
+            vec![
+                assessment(
+                    42,
+                    1,
+                    ReportState::Suppressed,
+                    vec![ReportReason::InteractiveTerminal],
+                ),
+                assessment(
+                    43,
+                    1,
+                    ReportState::Reportable,
+                    vec![ReportReason::MissingSessionEvidence],
+                ),
+            ],
+        ));
+        let suppressed = latest.explanation(42, None).unwrap();
+        assert_eq!(suppressed.report.state, ReportState::Suppressed);
+        assert_eq!(
+            suppressed.report.reasons,
+            [ReportReason::InteractiveTerminal]
+        );
+        let reportable = latest.explanation(43, None).unwrap();
+        assert_eq!(reportable.report.state, ReportState::Reportable);
+        assert_eq!(
+            reportable.report.reasons,
+            [ReportReason::MissingSessionEvidence]
+        );
     }
 
     #[test]
@@ -613,6 +706,7 @@ mod tests {
             provenance: Default::default(),
             session_evidence: Default::default(),
             monitor: None,
+            report: Default::default(),
             evaluations: Vec::new(),
         });
         latest.dismiss(finding(42, 1).id);
@@ -805,6 +899,7 @@ mod tests {
             provenance: Default::default(),
             session_evidence: Default::default(),
             monitor: None,
+            report: Default::default(),
             evaluations: Vec::new(),
         });
         assert_eq!(latest.alert_events(), before.as_slice());
@@ -827,6 +922,7 @@ mod tests {
             provenance: Default::default(),
             session_evidence: Default::default(),
             monitor: None,
+            report: Default::default(),
             evaluations: Vec::new(),
         });
         assert!(latest.action_state().is_none());

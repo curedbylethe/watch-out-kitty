@@ -90,7 +90,7 @@ fn run() -> Result<(), DaemonError> {
                             Response::error(ProtocolError {
                                 code: ErrorCode::Unavailable,
                                 message:
-                                    "explain is not available until a process tick has completed"
+                                    "explain is not available until the observation window is ready"
                                         .into(),
                             })
                         },
