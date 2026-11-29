@@ -32,9 +32,11 @@ member and root-child counts, summed resident bytes and summed CPU; summed
 resident bytes are a plain sum, not reclaimable memory. Before the daemon serves
 suggestions, `suppress_overlaps` drops nested tree findings, drops a tree whose
 root or ancestor has an abandonment finding, and drops individual memory
-findings under a reported tree. The detector runs on process-sampling
-ticks alongside the idle-memory, detached-context, abandonment and executable
-generation detectors; a request serves the cached result and never recomputes it. See [Measurement semantics](measurements.md)
+findings under a reported tree, and drops worker findings whose anchor lies in
+a reported tree or under an abandonment finding. The detector runs on
+process-sampling ticks alongside the idle-memory, detached-context, abandonment,
+executable-generation and duplicate-worker detectors; a request serves the
+cached result and never recomputes it. See [Measurement semantics](measurements.md)
 for thresholds and evidence fields.
 
 ## Abandonment detector
@@ -69,6 +71,21 @@ Evidence carries version strings sanitized to digits and dots and capped at 32
 bytes; versions describe what was observed, never an installed or latest release.
 The kind is advisory only and never action-eligible.
 
+## Duplicate worker detector
+
+`DuplicateWorkerDetector` in `detector.rs` groups current-scan identities by
+program key, install key, role, owner UID and supervisor bucket. The bucket is
+the same-scan resolved parent identity, or the session/process-group id when the
+parent is unresolved; without either the identity joins no group. It reports one
+finding per group, anchored at the earliest first-seen idle identity, only when
+at least three members share the group, at least two are idle under the
+provisional 1.0% / six-observation / 120-second floors, no member has a
+controlling terminal, and supervisor or session evidence corroborates the group.
+Each candidate identity gets an evaluation record, including rejections.
+Evidence is numeric and categorical only: counts, booleans, a role category and
+an observed span. No peer identity, path, name, session id or version crosses
+the socket. The `worker` kind is advisory only and never action-eligible.
+
 ## Module map
 
 | Path | Contents |
@@ -79,7 +96,7 @@ The kind is advisory only and never action-eligible.
 | `crates/syswatch-core/src/exe_family.rs` | Sanitized executable family, version and role identification |
 | `crates/syswatch-core/src/session.rs` | Collector advisory terminal and session evidence |
 | `crates/syswatch-core/src/config.rs` | Validated monitoring intervals |
-| `crates/syswatch-core/src/detector.rs` | Advisory idle memory, detached-context, idle-process-tree, idle-abandonment and executable-generation detectors |
+| `crates/syswatch-core/src/detector.rs` | Advisory idle memory, detached-context, idle-process-tree, idle-abandonment, executable-generation and duplicate-worker detectors |
 | `crates/syswatch-core/src/tree.rs` | Validated process forest, subtree traversal, coverage and overlap suppression |
 | `crates/syswatch-core/src/findings.rs` | Advisory findings, evidence, and cached suggestions payload |
 | `crates/syswatch-core/src/advisory.rs` | Read-only report eligibility and attachment verdicts from one scan's evidence |
