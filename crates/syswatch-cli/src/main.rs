@@ -436,6 +436,18 @@ mod tests {
     }
 
     #[test]
+    fn close_refuses_an_abandonment_reference() {
+        // No terminal and no daemon: reaching either stage would return a
+        // different code or send a request.
+        let reference = FindingId {
+            pid: 42,
+            start_time_secs: 5,
+            kind: FindingKind::Abandoned,
+        };
+        assert_eq!(run_close(reference), 2);
+    }
+
+    #[test]
     fn only_exact_yes_confirms() {
         for line in ["yes\n", "yes", "yes\r\n"] {
             assert!(confirmed(line), "{line:?}");

@@ -16,9 +16,9 @@ use std::{
     time::Duration,
 };
 use syswatch_core::{
-    AdvisoryFinding, Confidence, DetachmentCorroborator, DetachmentEvidence, EvaluationOutcome,
-    EvaluationRecord, FindingEvidence, FindingId, FindingKind, ProcessSnapshot,
-    SuggestionsSnapshot, UnixSignalSender,
+    AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, DetachmentCorroborator,
+    DetachmentEvidence, EvaluationOutcome, EvaluationRecord, FindingEvidence, FindingId,
+    FindingKind, ProcessSnapshot, RejectionReason, SuggestionsSnapshot, UnixSignalSender,
     collector::timestamp_ms,
     protocol::{
         ErrorCode, PROTOCOL_VERSION, ProtocolError, Request, RequestCommand, Response, encode_line,
@@ -855,6 +855,181 @@ fn tree_findings_are_served_once_and_dismissible_against_a_live_daemon() {
         suggestions.matches("\"pid\":44").count(),
         1,
         "{suggestions}"
+    );
+
+    server.shutdown().unwrap();
+}
+
+/// A seeded abandonment finding is served once, explained from the cached
+/// evaluation records, inspected as evidence, and refused by `close`.
+#[test]
+fn abandonment_finding_is_served_and_close_refuses_it() {
+    let dir = TempDir::new();
+    let now_ms = timestamp_ms();
+    let id = FindingId {
+        pid: 42,
+        start_time_secs: 100,
+        kind: FindingKind::Abandoned,
+    };
+    let finding = AdvisoryFinding {
+        id,
+        confidence: Confidence::High,
+        observed_at_ms: now_ms,
+        explanation: "subtree held memory while idle; review this tree".into(),
+        evidence: FindingEvidence {
+            sample_count: 6,
+            span_ms: 180_000,
+            cpu: None,
+            memory: None,
+            detachment: None,
+            tree: None,
+            abandonment: Some(AbandonmentEvidence::new(
+                vec![AbandonmentSignal::ParentIdentityChanged],
+                vec![AbandonmentSignal::RootOlderThanHistory],
+                vec![AbandonmentSignal::AncestryUnresolved],
+                3,
+                90 * 1024 * 1024,
+                3600,
+                6,
+                180_000,
+                Some(7),
+                Some(1_700_000_000_100),
+            )),
+        },
+    };
+    let reasons = [
+        RejectionReason::CorroborationMissing,
+        RejectionReason::LifecycleEvidenceMissing,
+        RejectionReason::RootYoungerThanFloor,
+        RejectionReason::SupervisedRoot,
+        RejectionReason::ActiveContext,
+        RejectionReason::BusyDescendant,
+        RejectionReason::AncestryUnresolved,
+        RejectionReason::HistoryTooShort,
+    ];
+    let scan = ProcessScan {
+        processes: vec![ProcessSnapshot {
+            pid: 42,
+            parent_pid: Some(1),
+            name: "worker".into(),
+            cpu_usage_percent: 0.0,
+            memory_bytes: 1,
+            start_time_secs: 100,
+        }],
+        observed_at_ms: now_ms,
+        suggestions: Some(SuggestionsSnapshot {
+            evaluated_at_ms: now_ms,
+            processes_updated_at_ms: now_ms,
+            findings: vec![finding],
+        }),
+        provenance: std::collections::BTreeMap::new(),
+        session_evidence: std::collections::BTreeMap::new(),
+        monitor: Some((999_999, 999_999)),
+        evaluations: reasons
+            .into_iter()
+            .map(|reason| EvaluationRecord {
+                identity: id.identity(),
+                kind: FindingKind::Abandoned,
+                observed_at_ms: Some(now_ms),
+                outcome: EvaluationOutcome::Rejected(reason),
+            })
+            .collect(),
+        report: std::collections::BTreeMap::new(),
+    };
+    let latest = Arc::new(Mutex::new(LatestSnapshot::default()));
+    latest.lock().unwrap().set_processes(scan);
+    let cache = Arc::clone(&latest);
+    let commands = Arc::clone(&latest);
+    let socket: PathBuf = socket_path(&dir);
+    let server: ServerHandle = start(
+        socket.clone(),
+        move || cache.lock().unwrap().cached(),
+        move |request: &Request| match request.command {
+            RequestCommand::Suggestions => {
+                Response::suggestions(commands.lock().unwrap().cached().suggestions.as_ref())
+            }
+            RequestCommand::Explain => {
+                let pid = request.pid.expect("explain requires a pid");
+                commands
+                    .lock()
+                    .unwrap()
+                    .explanation(pid, request.start_time_secs)
+                    .map_or_else(
+                        || {
+                            Response::error(ProtocolError {
+                                code: ErrorCode::Unavailable,
+                                message: "no process tick has completed".to_owned(),
+                            })
+                        },
+                        Response::explain,
+                    )
+            }
+            RequestCommand::Status
+            | RequestCommand::Processes
+            | RequestCommand::ClosePreview
+            | RequestCommand::CloseConfirm
+            | RequestCommand::Dismiss => Response::error(ProtocolError {
+                code: ErrorCode::UnsupportedCommand,
+                message: "not a command for this handler".to_owned(),
+            }),
+        },
+    )
+    .expect("start seeded daemon server");
+
+    let suggestions = run_cli(&socket, &["suggestions"]);
+    assert!(suggestions.status.success());
+    let stdout = String::from_utf8_lossy(&suggestions.stdout);
+    assert_eq!(stdout.matches("42-100-abandonment").count(), 1, "{stdout}");
+
+    let inspected = run_cli(&socket, &["inspect", "42-100-abandonment"]);
+    assert!(
+        inspected.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&inspected.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&inspected.stdout);
+    for line in [
+        "  Root age: 3600 s",
+        "  Tree: 3 members, summed RSS 90.0 MiB (plain sum)",
+        "  observed: parent identity changed",
+        "  inferred: root older than retained history",
+        "  also observed: parent identity unresolved in this scan",
+        "  previous parent: 7",
+        "  parent changed at: 1700000000100",
+    ] {
+        assert!(stdout.contains(line), "missing {line:?} in {stdout}");
+    }
+
+    let explained = run_cli(&socket, &["explain", "42", "--start", "100"]);
+    assert!(
+        explained.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&explained.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&explained.stdout);
+    for text in [
+        "corroboration missing",
+        "lifecycle evidence missing",
+        "root younger than floor",
+        "supervised root",
+        "active context",
+        "busy descendant",
+        "ancestry unresolved",
+        "history too short",
+    ] {
+        assert!(stdout.contains(text), "missing {text:?} in {stdout}");
+    }
+
+    let refused = run_cli(&socket, &["close", "42-100-abandonment"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("close refuses 42-100-abandonment"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("abandonment findings are advisory only"),
+        "{stderr}"
     );
 
     server.shutdown().unwrap();

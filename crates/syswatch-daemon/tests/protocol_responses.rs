@@ -11,9 +11,9 @@ use std::{
     thread,
 };
 use syswatch_core::{
-    AdvisoryFinding, Confidence, DetachmentCorroborator, DetachmentEvidence, EvaluationOutcome,
-    EvaluationRecord, FindingEvidence, FindingId, FindingKind, ProcessSnapshot,
-    SuggestionsSnapshot, UnixSignalSender,
+    AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, DetachmentCorroborator,
+    DetachmentEvidence, EvaluationOutcome, EvaluationRecord, FindingEvidence, FindingId,
+    FindingKind, ProcessSnapshot, SuggestionsSnapshot, UnixSignalSender,
     collector::timestamp_ms,
     protocol::{
         ErrorCode, PROTOCOL_VERSION, ProtocolError, Request, RequestCommand, Response, encode_line,
@@ -49,7 +49,7 @@ fn status_response_carries_the_aggregate_and_freshness() {
     let line = poll(&daemon, RequestCommand::Status, |line| {
         line.contains("\"kind\":\"status\"")
     });
-    assert!(line.contains("\"version\":3"));
+    assert!(line.contains("\"version\":4"));
     assert!(field_u64(&line, "timestamp_ms").is_some());
     let cpu = field_f64(&line, "cpu_usage_percent").unwrap();
     assert!(cpu.is_finite() && (0.0..=100.0).contains(&cpu));
@@ -198,6 +198,42 @@ fn memory_finding(pid: u32, start_time_secs: u64) -> AdvisoryFinding {
     finding.id.kind = FindingKind::Memory;
     finding.evidence.detachment = None;
     finding
+}
+
+fn abandonment_finding(pid: u32, start_time_secs: u64) -> AdvisoryFinding {
+    AdvisoryFinding {
+        id: FindingId {
+            pid,
+            start_time_secs,
+            kind: FindingKind::Abandoned,
+        },
+        confidence: Confidence::High,
+        observed_at_ms: timestamp_ms(),
+        explanation: "subtree held memory while idle; review this tree".into(),
+        evidence: FindingEvidence {
+            sample_count: 6,
+            span_ms: 180_000,
+            cpu: None,
+            memory: None,
+            detachment: None,
+            tree: None,
+            abandonment: Some(AbandonmentEvidence::new(
+                vec![
+                    AbandonmentSignal::ParentIdentityChanged,
+                    AbandonmentSignal::ParentIdentityDisappeared,
+                ],
+                vec![AbandonmentSignal::RootOlderThanHistory],
+                vec![AbandonmentSignal::AncestryUnresolved],
+                3,
+                90 * 1024 * 1024,
+                3600,
+                6,
+                180_000,
+                Some(7),
+                Some(1_700_000_000_100),
+            )),
+        },
+    }
 }
 
 fn reported_record(finding: &AdvisoryFinding) -> EvaluationRecord {
@@ -357,6 +393,50 @@ fn detached_finding_is_served_and_cannot_authorize_a_signal() {
     .unwrap();
     assert!(confirm.contains("\"denied\""), "{confirm}");
     assert!(!confirm.contains("sigterm"), "{confirm}");
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn suggestions_serve_one_abandonment_finding_and_dismiss_it() {
+    let dir = TempDir::new();
+    let finding = abandonment_finding(42, 100);
+    let (server, _, socket) = seeded_server(&dir, Some(seeded_scan(vec![finding.clone()])));
+
+    let suggestions = request(
+        &socket,
+        &line(RequestCommand::Suggestions, None, None, None),
+    )
+    .unwrap();
+    assert_eq!(
+        suggestions.matches("\"kind\":\"abandonment\"").count(),
+        1,
+        "{suggestions}"
+    );
+    assert!(
+        suggestions.contains(r#""previous_parent_pid":7"#),
+        "{suggestions}"
+    );
+    assert!(suggestions.contains(r#""member_count":3"#), "{suggestions}");
+
+    let dismissed = request(
+        &socket,
+        &line(RequestCommand::Dismiss, Some(finding.id), None, None),
+    )
+    .unwrap();
+    assert!(
+        dismissed.contains("\"kind\":\"dismiss_result\""),
+        "{dismissed}"
+    );
+
+    let suggestions = request(
+        &socket,
+        &line(RequestCommand::Suggestions, None, None, None),
+    )
+    .unwrap();
+    assert!(
+        !suggestions.contains("\"kind\":\"abandonment\""),
+        "{suggestions}"
+    );
     server.shutdown().unwrap();
 }
 
