@@ -91,6 +91,14 @@ pub enum RejectionReason {
     AncestryUnresolved,
     /// Retained history is below the configured coverage floor.
     HistoryTooShort,
+    /// No recognized version was observed for this identity.
+    VersionUnrecognized,
+    /// No numerically newer generation was observed in the same scan.
+    NoNewerGenerationObserved,
+    /// A retained tick exceeded the idle CPU ceiling.
+    GenerationNotIdle,
+    /// Age, retained ticks, span or staleness did not meet the generation floor.
+    InsufficientHistory,
 }
 
 /// Outcome of one detector for one observed process.

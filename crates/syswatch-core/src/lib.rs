@@ -35,11 +35,14 @@ pub use alerts::{AlertEvent, AlertPolicy, AlertReason, DEFAULT_ALERT_COOLDOWN_MS
 pub use collector::Collector;
 pub use config::{ConfigError, MonitoringConfig};
 pub use detector::{
+    DEFAULT_MAX_GENERATION_IDLE_CPU_PERCENT, DEFAULT_MAX_GENERATION_STALENESS_MS,
     DEFAULT_MIN_CORROBORATING_ANCESTRY_HOPS, DEFAULT_MIN_DETACHED_SCANS,
-    DEFAULT_MIN_DETACHED_SPAN_MS, DEFAULT_MIN_TREE_MEMBERS, DEFAULT_MIN_TREE_MEMORY_BYTES,
-    DEFAULT_MIN_TREE_SPAN_MS, DEFAULT_MIN_TREE_VALID_OBSERVATIONS, DEFAULT_SCAN_INTERVAL_MS,
-    DetachedContextDetector, DetectorConfig, IdleAbandonmentDetector, IdleMemoryCandidate,
-    IdleMemoryDetector, IdleProcessTreeDetector,
+    DEFAULT_MIN_DETACHED_SPAN_MS, DEFAULT_MIN_GENERATION_AGE_SECS,
+    DEFAULT_MIN_GENERATION_OBSERVATIONS, DEFAULT_MIN_GENERATION_SPAN_MS, DEFAULT_MIN_TREE_MEMBERS,
+    DEFAULT_MIN_TREE_MEMORY_BYTES, DEFAULT_MIN_TREE_SPAN_MS, DEFAULT_MIN_TREE_VALID_OBSERVATIONS,
+    DEFAULT_SCAN_INTERVAL_MS, DetachedContextDetector, DetectorConfig,
+    ExecutableGenerationDetector, IdleAbandonmentDetector, IdleMemoryCandidate, IdleMemoryDetector,
+    IdleProcessTreeDetector,
 };
 pub use eligibility::{
     Ancestry, AncestryOutcome, EligibilityAssessment, EligibilityReason, EligibilityState,
@@ -57,9 +60,11 @@ pub use explain::{
 pub use findings::{
     AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, CpuActivity,
     DetachmentCorroborator, DetachmentEvidence, FindingEvidence, FindingId, FindingKind,
-    MemoryActivity, SuggestionsSnapshot, TreeEvidence,
+    GenerationEvidence, MemoryActivity, SuggestionsSnapshot, TreeEvidence,
 };
-pub use history::{HistoryLimits, ProcessHistory, ProcessObservation, ProcessRecord};
+pub use history::{
+    ExecutableRecord, HistoryLimits, ProcessHistory, ProcessObservation, ProcessRecord,
+};
 pub use preflight::{
     PreflightAssessment, PreflightConclusion, PreflightObservation, PreflightReason,
     PreflightRequest, RequestedAction,

@@ -404,7 +404,7 @@ mod tests {
     fn serves_the_cached_snapshot_as_status() {
         let dir = TempDir::new();
         let server = server(dir.socket());
-        let line = request(&dir.socket(), "{\"version\":4,\"command\":\"status\"}\n");
+        let line = request(&dir.socket(), "{\"version\":5,\"command\":\"status\"}\n");
         assert!(line.contains("\"kind\":\"status\""));
         assert!(line.contains("\"timestamp_ms\":123"));
         server.shutdown().unwrap();
@@ -420,7 +420,7 @@ mod tests {
             .unwrap();
         thread::sleep(Duration::from_millis(100));
         stream
-            .write_all(b"{\"version\":4,\"command\":\"status\"}\n")
+            .write_all(b"{\"version\":5,\"command\":\"status\"}\n")
             .unwrap();
         let mut response = String::new();
         assert!(BufReader::new(stream).read_line(&mut response).unwrap() > 0);
@@ -432,7 +432,7 @@ mod tests {
     fn serves_processes_from_the_cached_snapshot() {
         let dir = TempDir::new();
         let server = server(dir.socket());
-        let line = request(&dir.socket(), "{\"version\":4,\"command\":\"processes\"}\n");
+        let line = request(&dir.socket(), "{\"version\":5,\"command\":\"processes\"}\n");
         assert!(line.contains("\"kind\":\"processes\""));
         assert!(line.contains("\"name\":\"worker\""));
         server.shutdown().unwrap();
@@ -445,7 +445,7 @@ mod tests {
         for command in ["status", "processes"] {
             let line = request(
                 &dir.socket(),
-                &format!("{{\"version\":4,\"command\":\"{command}\"}}\n"),
+                &format!("{{\"version\":5,\"command\":\"{command}\"}}\n"),
             );
             assert!(line.contains("\"code\":\"unavailable\""));
             assert!(line.contains("no snapshot has been collected yet"));
@@ -472,11 +472,11 @@ mod tests {
         .unwrap();
         let line = request(
             &dir.socket(),
-            "{\"version\":4,\"command\":\"suggestions\"}\n",
+            "{\"version\":5,\"command\":\"suggestions\"}\n",
         );
         assert!(line.contains("\"kind\":\"suggestions\""));
         assert!(line.contains("\"findings\":[]"));
-        let line = request(&dir.socket(), "{\"version\":4,\"command\":\"status\"}\n");
+        let line = request(&dir.socket(), "{\"version\":5,\"command\":\"status\"}\n");
         assert!(line.contains("no snapshot has been collected yet"));
         server.shutdown().unwrap();
     }
@@ -487,7 +487,7 @@ mod tests {
         let server = start(dir.socket(), Cached::default, no_action).unwrap();
         let line = request(
             &dir.socket(),
-            "{\"version\":4,\"command\":\"suggestions\"}\n",
+            "{\"version\":5,\"command\":\"suggestions\"}\n",
         );
         assert!(line.contains("\"code\":\"unavailable\""));
         assert!(line.contains(
@@ -513,7 +513,7 @@ mod tests {
         .unwrap();
         request(
             &dir.socket(),
-            "{\"version\":4,\"command\":\"suggestions\"}\n",
+            "{\"version\":5,\"command\":\"suggestions\"}\n",
         );
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         server.shutdown().unwrap();
@@ -539,7 +539,7 @@ mod tests {
         .unwrap();
         for _ in 0..2 {
             assert!(
-                request(&dir.socket(), "{\"version\":4,\"command\":\"status\"}\n")
+                request(&dir.socket(), "{\"version\":5,\"command\":\"status\"}\n")
                     .contains("\"timestamp_ms\":123")
             );
         }
@@ -567,7 +567,7 @@ mod tests {
             io::ErrorKind::AddrInUse
         );
         assert!(
-            request(&dir.socket(), "{\"version\":4,\"command\":\"status\"}\n")
+            request(&dir.socket(), "{\"version\":5,\"command\":\"status\"}\n")
                 .contains("\"kind\":\"status\"")
         );
         assert!(dir.socket().exists());
@@ -580,7 +580,7 @@ mod tests {
         drop(UnixListener::bind(dir.socket()).unwrap());
         let server = server(dir.socket());
         assert!(
-            request(&dir.socket(), "{\"version\":4,\"command\":\"status\"}\n")
+            request(&dir.socket(), "{\"version\":5,\"command\":\"status\"}\n")
                 .contains("\"kind\":\"status\"")
         );
         server.shutdown().unwrap();
@@ -710,7 +710,7 @@ mod tests {
     fn rejects_crlf_request_lines() {
         let dir = TempDir::new();
         let server = server(dir.socket());
-        let response = request(&dir.socket(), "{\"version\":4,\"command\":\"status\"}\r\n");
+        let response = request(&dir.socket(), "{\"version\":5,\"command\":\"status\"}\r\n");
         assert!(response.contains("\"code\":\"malformed_request\""));
         server.shutdown().unwrap();
     }
@@ -723,7 +723,7 @@ mod tests {
         let clients: Vec<_> = (0..2)
             .map(|_| {
                 let path = path.clone();
-                thread::spawn(move || request(&path, "{\"version\":4,\"command\":\"status\"}\n"))
+                thread::spawn(move || request(&path, "{\"version\":5,\"command\":\"status\"}\n"))
             })
             .collect();
         for client in clients {
@@ -738,7 +738,7 @@ mod tests {
         let server = server(dir.socket());
         for _ in 0..2 {
             assert!(
-                request(&dir.socket(), "{\"version\":4,\"command\":\"status\"}\n")
+                request(&dir.socket(), "{\"version\":5,\"command\":\"status\"}\n")
                     .contains("\"kind\":\"status\"")
             );
         }
@@ -752,7 +752,7 @@ mod tests {
         let mut stream = UnixStream::connect(dir.socket()).unwrap();
         stream
             .write_all(
-                b"{\"version\":4,\"command\":\"status\"}\n{\"version\":4,\"command\":\"status\"}\n",
+                b"{\"version\":5,\"command\":\"status\"}\n{\"version\":5,\"command\":\"status\"}\n",
             )
             .unwrap();
         stream

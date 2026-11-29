@@ -247,7 +247,7 @@ mod tests {
             io::BufReader::new(&mut stream)
                 .read_line(&mut request)
                 .unwrap();
-            assert_eq!(request, "{\"version\":4,\"command\":\"status\"}\n");
+            assert_eq!(request, "{\"version\":5,\"command\":\"status\"}\n");
             stream.write_all(wire.as_bytes()).unwrap();
         });
         let response = request(
@@ -277,7 +277,7 @@ mod tests {
             io::BufReader::new(&mut stream)
                 .read_line(&mut request)
                 .unwrap();
-            assert_eq!(request, "{\"version\":4,\"command\":\"processes\"}\n");
+            assert_eq!(request, "{\"version\":5,\"command\":\"processes\"}\n");
             stream.write_all(wire.as_bytes()).unwrap();
         });
         let response = request(
@@ -310,7 +310,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 line,
-                "{\"version\":4,\"command\":\"explain\",\"pid\":42,\"start_time_secs\":7}\n"
+                "{\"version\":5,\"command\":\"explain\",\"pid\":42,\"start_time_secs\":7}\n"
             );
             stream.write_all(wire.as_bytes()).unwrap();
         });
