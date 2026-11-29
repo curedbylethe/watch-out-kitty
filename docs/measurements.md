@@ -86,9 +86,10 @@ observed evidence and never authorizes a process action.
 The `tree` detector builds one parent/child forest from a single scan's
 validated provenance. An edge needs a parent identity with the same start time
 in that scan; an unvalidated or missing parent truncates the subtree. Only
-user-owned roots with a reported absent controlling terminal are candidates. A
-root is reported when at least three members, including the root, hold at least
-134 217 728 bytes (128 MiB) of summed resident memory, aligned tree ticks span
+user-owned roots with an absent or unknown controlling terminal are candidates.
+A root is reported when at least three members, including the root, hold at
+least 134 217 728 bytes (128 MiB) of summed resident memory, aligned tree ticks
+span
 at least 120 seconds, at least six ticks have a finite summed CPU sample, and
 summed CPU stays at or below 1.0% on every tick. The newest tick must be no more
 than 30 seconds old. Coverage joins each member's retained observations on scan
@@ -194,7 +195,7 @@ applies the signal to whichever process holds the PID when the signal is sent;
 macOS has no `pidfd`, so identity-safe signalling is not atomic. Prohibited:
 SIGKILL, escalation, retry, force, sudo, bulk actions, and advisor-triggered
 actions. The preflight performs no lookup of its own. The close requests carry its
-typed result over the socket; the protocol is at version 2.
+typed result over the socket; the protocol is at version 3.
 
 The daemon runs preflight itself, on its latest cached scan, which supplies the
 processes, provenance, and monitor identity together. A separate read-only
@@ -257,7 +258,7 @@ Safety limits. The command sends at most one SIGTERM per run. It never sends
 SIGKILL, retries, escalates, uses sudo, or acts on several processes. Background
 sampling, advisory findings, and any Kitty rendering stay read-only. A requested
 signal is not an exit: the kernel applies it to whichever process holds the PID at
-delivery, and macOS has no `pidfd` to close that gap. `wok close` refuses a
-`detached` reference before connecting, as a courtesy; the core preflight is the
-guard. A dismissed memory finding can still be closed by its full reference; the
-preview shows its current evidence.
+delivery, and macOS has no `pidfd` to close that gap. `wok close` refuses every
+advisory-only reference (`cpu`, `tree`, `detached`) before connecting, as a
+courtesy; the core preflight is the guard. A dismissed memory finding can still
+be closed by its full reference; the preview shows its current evidence.

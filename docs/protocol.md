@@ -75,7 +75,7 @@ suggestions reply carries: dismissed findings removed, then sorted and capped.
 A query that does not resolve to one process (`not_observed`,
 `start_time_mismatch` or `ambiguous`) carries `"report":null` and
 `"evaluations":null`, because no assessment happened. The daemon stores at most
-2,048 evaluation records per tick, two per identity in identity order; a
+3,072 evaluation records per tick, three per identity in identity order; a
 resolved identity beyond that bound carries `"evaluations":null`, meaning it
 was not evaluated, never that every detector passed it. A PID absent from that
 tick resolves as `not_observed`; `explain` answers `unavailable` until suggestions are available; `dismiss`
