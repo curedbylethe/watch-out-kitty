@@ -263,13 +263,13 @@ pub fn suppress_overlaps(
             let kept = ancestors
                 .iter()
                 .rev()
-                .find_map(|ancestor| tree_ids.get(ancestor).copied())
+                .chain(std::iter::once(&identity))
+                .find_map(|node| abandonment_ids.get(node).copied())
                 .or_else(|| {
                     ancestors
                         .iter()
                         .rev()
-                        .chain(std::iter::once(&identity))
-                        .find_map(|node| abandonment_ids.get(node).copied())
+                        .find_map(|ancestor| tree_ids.get(ancestor).copied())
                 });
             match kept {
                 Some(kept) => {
@@ -280,6 +280,21 @@ pub fn suppress_overlaps(
                     false
                 }
                 None => true,
+            }
+        }
+        FindingKind::Abandoned => {
+            let kept = full_ancestry(provenance, finding.id.identity())
+                .iter()
+                .rev()
+                .find_map(|ancestor| abandonment_ids.get(ancestor).copied());
+            if let Some(kept) = kept {
+                decisions.push(OverlapDecision {
+                    removed: finding.id,
+                    kept,
+                });
+                false
+            } else {
+                true
             }
         }
         FindingKind::Memory => {
@@ -1162,6 +1177,31 @@ mod tests {
 
         fn ids(findings: &[AdvisoryFinding]) -> Vec<FindingId> {
             findings.iter().map(|finding| finding.id).collect()
+        }
+
+        #[test]
+        fn abandonment_suppression_names_surviving_outer_finding() {
+            let outer = finding(10, 1, FindingKind::Abandoned);
+            let inner = finding(20, 1, FindingKind::Abandoned);
+            let tree = finding(20, 1, FindingKind::MemoryTree);
+            let mut findings = vec![
+                outer.clone(),
+                inner.clone(),
+                tree.clone(),
+                finding(10, 1, FindingKind::MemoryTree),
+            ];
+            let decisions = suppress_overlaps(&mut findings, &fixture_scan());
+            assert_eq!(ids(&findings), vec![outer.id]);
+            assert!(
+                decisions
+                    .iter()
+                    .any(|d| d.removed == inner.id && d.kept == outer.id)
+            );
+            assert!(
+                decisions
+                    .iter()
+                    .any(|d| d.removed == tree.id && d.kept == outer.id)
+            );
         }
 
         #[test]
