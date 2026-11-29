@@ -17,7 +17,7 @@ ABSENT = object()  # distinguishes an absent field from an explicit null
 def status_body(update=ABSENT, **overrides):
     body = {
         "kind": "status",
-        "version": 4,
+        "version": 5,
         "aggregate": {
             "timestamp_ms": 1_000,
             "cpu_usage_percent": 12.5,
@@ -36,7 +36,7 @@ def status_body(update=ABSENT, **overrides):
 def suggestions_body(findings=(), **overrides):
     body = {
         "kind": "suggestions",
-        "version": 4,
+        "version": 5,
         "evaluated_at_ms": 1_000,
         "processes_updated_at_ms": 950,
         "findings": list(findings),
@@ -121,16 +121,16 @@ class StatusDecodingTests(unittest.TestCase):
         self.assertEqual(run(raw).state, "malformed_response")
 
     def test_unavailable_error_is_warming_up_with_message(self):
-        result = run({"kind": "error", "version": 4, "code": "unavailable", "message": "no snapshot yet"})
+        result = run({"kind": "error", "version": 5, "code": "unavailable", "message": "no snapshot yet"})
         self.assertEqual(result.state, "warming_up")
         self.assertEqual(result.message, "no snapshot yet")
 
     def test_unsupported_version_error_is_protocol_mismatch(self):
-        result = run({"kind": "error", "version": 4, "code": "unsupported_version", "message": "v"})
+        result = run({"kind": "error", "version": 5, "code": "unsupported_version", "message": "v"})
         self.assertEqual(result.state, "protocol_mismatch")
 
     def test_unsupported_command_error_is_daemon_error_with_code(self):
-        result = run({"kind": "error", "version": 4, "code": "unsupported_command", "message": "m"})
+        result = run({"kind": "error", "version": 5, "code": "unsupported_command", "message": "m"})
         self.assertEqual(result.state, "daemon_error")
         self.assertEqual(result.error_code, "unsupported_command")
 

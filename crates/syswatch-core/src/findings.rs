@@ -25,6 +25,9 @@ pub struct FindingEvidence {
     /// Abandonment evidence, only for an `Abandoned` finding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub abandonment: Option<AbandonmentEvidence>,
+    /// Generation evidence, only for an `ExecutableGeneration` finding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<GenerationEvidence>,
 }
 
 /// Aggregate evidence of a stable idle subtree.
@@ -88,6 +91,32 @@ pub struct AbandonmentEvidence {
     pub previous_parent_pid: Option<u32>,
     /// Time of the parent change, in milliseconds since the Unix epoch.
     pub parent_changed_at_ms: Option<u64>,
+}
+
+/// Evidence of an older executable generation observed alongside a newer one.
+///
+/// Version strings are sanitized to digits and dots and capped at 32 bytes.
+/// They describe what was observed, not what is installed or current.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GenerationEvidence {
+    /// Sanitized version of the older generation, when recognized.
+    pub older_version: Option<String>,
+    /// Sanitized newest version observed in the same scan, when recognized.
+    pub newer_version: Option<String>,
+    /// Whether this identity carried a recognized version.
+    pub version_recognized: bool,
+    /// Number of distinct recognized versions observed in the group.
+    pub observed_versions: u32,
+    /// Whether a numerically newer generation was observed in the same scan.
+    pub newer_generation_seen: bool,
+    /// Whether the executable path was absent at observation time.
+    pub executable_missing: bool,
+    /// Whether the observed family or version changed for this identity.
+    pub executable_replaced: bool,
+    /// Wall-clock age from this identity's start time, in seconds.
+    pub age_secs: u64,
+    /// Number of retained idle ticks supporting the finding.
+    pub idle_ticks: u32,
 }
 
 /// Evidence of a sustained detached context.
@@ -184,6 +213,7 @@ impl FindingEvidence {
             detachment: None,
             tree: None,
             abandonment: None,
+            generation: None,
         }
     }
 }
@@ -207,6 +237,9 @@ pub enum FindingKind {
     /// Corroborated long-lived tree whose parentage changed or vanished.
     #[serde(rename = "abandonment")]
     Abandoned,
+    /// Older idle executable generation running alongside a newer one.
+    #[serde(rename = "generation")]
+    ExecutableGeneration,
 }
 
 impl FindingKind {
@@ -254,6 +287,7 @@ impl std::fmt::Display for FindingKind {
             Self::MemoryTree => "tree",
             Self::Detached => "detached",
             Self::Abandoned => "abandonment",
+            Self::ExecutableGeneration => "generation",
         })
     }
 }
@@ -322,7 +356,7 @@ pub fn sort(findings: &mut [AdvisoryFinding]) {
 mod tests {
     use super::{
         AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, FindingEvidence,
-        FindingId, FindingKind, sort,
+        FindingId, FindingKind, GenerationEvidence, sort,
     };
     use crate::history::{HistoryLimits, ProcessHistory};
     use crate::snapshot::ProcessSnapshot;
@@ -377,6 +411,7 @@ mod tests {
                 detachment: None,
                 tree: None,
                 abandonment: None,
+                generation: None,
             },
         }
     }
@@ -528,6 +563,7 @@ mod tests {
         assert!(!FindingKind::Detached.action_eligible());
         assert!(!FindingKind::MemoryTree.action_eligible());
         assert!(!FindingKind::Abandoned.action_eligible());
+        assert!(!FindingKind::ExecutableGeneration.action_eligible());
     }
 
     #[test]
@@ -638,6 +674,7 @@ mod tests {
             FindingKind::Memory,
             FindingKind::Detached,
             FindingKind::Abandoned,
+            FindingKind::ExecutableGeneration,
         ] {
             let wire = serde_json::to_string(&kind).unwrap();
             assert_eq!(kind.to_string(), wire.trim_matches('"'));
@@ -659,6 +696,10 @@ mod tests {
             serde_json::to_string(&FindingKind::Detached).unwrap(),
             "\"detached\""
         );
+        assert_eq!(
+            serde_json::to_string(&FindingKind::ExecutableGeneration).unwrap(),
+            "\"generation\""
+        );
         assert_eq!(serde_json::to_string(&Confidence::Low).unwrap(), "\"low\"");
         assert_eq!(
             serde_json::to_string(&Confidence::Medium).unwrap(),
@@ -674,6 +715,7 @@ mod tests {
             FindingKind::Memory,
             FindingKind::Detached,
             FindingKind::Abandoned,
+            FindingKind::ExecutableGeneration,
         ] {
             assert_eq!(
                 serde_json::from_str::<FindingKind>(&serde_json::to_string(&kind).unwrap())
@@ -803,6 +845,50 @@ mod tests {
             serde_json::to_string(&finding).unwrap(),
             r#"{"id":{"pid":42,"start_time_secs":1700000000,"kind":"cpu"},"confidence":"medium","observed_at_ms":1700000000200,"explanation":"pid 42 (worker) used CPU continuously over the retained window","evidence":{"sample_count":3,"span_ms":200,"cpu":{"max_percent":95.0,"mean_percent":80.0,"valid_samples":2},"memory":{"latest_bytes":6144,"max_bytes":8192}}}"#
         );
+    }
+
+    #[test]
+    fn generation_json_shape_is_stable() {
+        let mut found = finding(42, 1_700_000_000, FindingKind::ExecutableGeneration, 10);
+        found.evidence.generation = Some(GenerationEvidence {
+            older_version: Some("2.1.330".into()),
+            newer_version: Some("2.1.332".into()),
+            version_recognized: true,
+            observed_versions: 2,
+            newer_generation_seen: true,
+            executable_missing: false,
+            executable_replaced: false,
+            age_secs: 3_600,
+            idle_ticks: 7,
+        });
+        let serialized = serde_json::to_string(&found).unwrap();
+        assert_eq!(
+            serialized,
+            r#"{"id":{"pid":42,"start_time_secs":1700000000,"kind":"generation"},"confidence":"medium","observed_at_ms":10,"explanation":"pid 42 (worker) used CPU continuously over the retained window","evidence":{"sample_count":0,"span_ms":0,"cpu":null,"memory":null,"generation":{"older_version":"2.1.330","newer_version":"2.1.332","version_recognized":true,"observed_versions":2,"newer_generation_seen":true,"executable_missing":false,"executable_replaced":false,"age_secs":3600,"idle_ticks":7}}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<AdvisoryFinding>(&serialized).unwrap(),
+            found
+        );
+
+        found.evidence.generation = None;
+        let serialized = serde_json::to_string(&found).unwrap();
+        assert!(!serialized.contains("\"generation\":{"));
+        assert_eq!(
+            serde_json::from_str::<AdvisoryFinding>(&serialized).unwrap(),
+            found
+        );
+    }
+
+    #[test]
+    fn generation_kind_uses_its_wire_name_in_a_reference() {
+        let id = FindingId {
+            pid: 42,
+            start_time_secs: 1_700_000_000,
+            kind: FindingKind::ExecutableGeneration,
+        };
+        assert_eq!(id.reference(), "42-1700000000-generation");
+        assert_eq!(FindingKind::ExecutableGeneration.to_string(), "generation");
     }
 
     #[test]

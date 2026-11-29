@@ -17,7 +17,7 @@ fn close_preview_for_an_absent_identity_is_not_found() {
     let daemon = Daemon::start(&dir);
     let line = send(
         &daemon,
-        &format!(r#"{{"version":4,"command":"close_preview",{ABSENT}}}"#),
+        &format!(r#"{{"version":5,"command":"close_preview",{ABSENT}}}"#),
     );
     assert!(line.contains(r#""kind":"error""#), "{line}");
     assert!(line.contains(r#""code":"not_found""#), "{line}");
@@ -29,7 +29,7 @@ fn close_confirm_for_an_absent_identity_is_not_found() {
     let daemon = Daemon::start(&dir);
     let line = send(
         &daemon,
-        &format!(r#"{{"version":4,"command":"close_confirm",{ABSENT}}}"#),
+        &format!(r#"{{"version":5,"command":"close_confirm",{ABSENT}}}"#),
     );
     assert!(line.contains(r#""code":"not_found""#), "{line}");
 }
@@ -38,7 +38,7 @@ fn close_confirm_for_an_absent_identity_is_not_found() {
 fn close_preview_without_a_finding_is_malformed() {
     let dir = TempDir::new();
     let daemon = Daemon::start(&dir);
-    let line = send(&daemon, r#"{"version":4,"command":"close_preview"}"#);
+    let line = send(&daemon, r#"{"version":5,"command":"close_preview"}"#);
     assert!(line.contains(r#""code":"malformed_request""#), "{line}");
 }
 
@@ -48,7 +48,7 @@ fn status_with_a_finding_is_malformed() {
     let daemon = Daemon::start(&dir);
     let line = send(
         &daemon,
-        &format!(r#"{{"version":4,"command":"status",{ABSENT}}}"#),
+        &format!(r#"{{"version":5,"command":"status",{ABSENT}}}"#),
     );
     assert!(line.contains(r#""code":"malformed_request""#), "{line}");
 }

@@ -5,13 +5,13 @@ use syswatch_core::provenance::ProcessProvenance;
 use syswatch_core::session::SessionEvidence;
 use syswatch_core::{
     AggregateSnapshot, Collector, DetachedContextDetector, Detector, DetectorConfig,
-    EvaluationView, IdleAbandonmentDetector, IdleMemoryDetector, IdleProcessTreeDetector,
-    ProcessHistory, ProcessSnapshot, ResolveCache, SuggestionsSnapshot,
+    EvaluationView, ExecutableGenerationDetector, IdleAbandonmentDetector, IdleMemoryDetector,
+    IdleProcessTreeDetector, ProcessHistory, ProcessSnapshot, ResolveCache, SuggestionsSnapshot,
     eligibility::monitor_identity, findings,
 };
 
 /// Number of detectors in the sampling array; also bounds the explain cache.
-pub(crate) const DETECTOR_COUNT: usize = 4;
+pub(crate) const DETECTOR_COUNT: usize = 5;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessScan {
@@ -130,6 +130,7 @@ impl Sampler for LiveSampler {
                 &DetachedContextDetector,
                 &IdleProcessTreeDetector,
                 &IdleAbandonmentDetector,
+                &ExecutableGenerationDetector,
             ];
             let mut findings = Vec::new();
             for detector in detectors {
@@ -249,6 +250,11 @@ mod tests {
             scan.evaluations
                 .iter()
                 .any(|record| record.kind == FindingKind::Abandoned)
+        );
+        assert!(
+            scan.evaluations
+                .iter()
+                .any(|record| record.kind == FindingKind::ExecutableGeneration)
         );
         assert_eq!(scan.report.len(), scan.processes.len());
     }

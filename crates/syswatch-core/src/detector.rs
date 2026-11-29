@@ -11,10 +11,11 @@ use crate::eligibility::AncestryOutcome;
 use crate::evaluation::{
     Detector, EvaluationOutcome, EvaluationRecord, EvaluationView, RejectionReason,
 };
+use crate::exe_family::ExeVersion;
 use crate::findings::{
     self, AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, CpuActivity,
     DetachmentCorroborator, DetachmentEvidence, FindingEvidence, FindingId, FindingKind,
-    MemoryActivity, TreeEvidence,
+    GenerationEvidence, MemoryActivity, TreeEvidence,
 };
 use crate::history::{ProcessHistory, ProcessRecord};
 use crate::provenance::ParentContext;
@@ -55,6 +56,16 @@ pub const DEFAULT_MIN_ABANDONMENT_TICKS: usize = 3;
 pub const DEFAULT_MIN_ABANDONMENT_SPAN_MS: u64 = 120_000;
 /// Default minimum observed signals for an abandonment candidate.
 pub const DEFAULT_MIN_ABANDONMENT_SIGNALS: usize = 2;
+/// Provisional (Q-04): minimum wall-clock age of an older generation, in seconds.
+pub const DEFAULT_MIN_GENERATION_AGE_SECS: u64 = 3_600;
+/// Provisional (Q-04): minimum count of valid idle observations of an older generation.
+pub const DEFAULT_MIN_GENERATION_OBSERVATIONS: usize = 6;
+/// Provisional (Q-04): minimum span of valid idle observations, in milliseconds.
+pub const DEFAULT_MIN_GENERATION_SPAN_MS: u64 = 120_000;
+/// Provisional (Q-04): maximum CPU percentage on every retained tick of an older generation.
+pub const DEFAULT_MAX_GENERATION_IDLE_CPU_PERCENT: f32 = 1.0;
+/// Provisional (Q-04): maximum age of the newest supporting observation, in milliseconds.
+pub const DEFAULT_MAX_GENERATION_STALENESS_MS: u64 = 30_000;
 
 /// Thresholds for history-only candidate evaluation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,6 +104,16 @@ pub struct DetectorConfig {
     pub min_abandonment_span_ms: u64,
     /// Minimum observed signals corroborating an abandonment candidate.
     pub min_abandonment_signals: usize,
+    /// Provisional (Q-04): minimum wall-clock age of an older generation, in seconds.
+    pub min_generation_age_secs: u64,
+    /// Provisional (Q-04): minimum count of valid idle observations of an older generation.
+    pub min_generation_observations: usize,
+    /// Provisional (Q-04): minimum span of valid idle observations, in milliseconds.
+    pub min_generation_span_ms: u64,
+    /// Provisional (Q-04): maximum CPU percentage on every retained tick of an older generation.
+    pub max_generation_idle_cpu_percent: f32,
+    /// Provisional (Q-04): maximum age of the newest supporting observation, in milliseconds.
+    pub max_generation_staleness_ms: u64,
 }
 impl Default for DetectorConfig {
     fn default() -> Self {
@@ -114,6 +135,11 @@ impl Default for DetectorConfig {
             min_abandonment_ticks: DEFAULT_MIN_ABANDONMENT_TICKS,
             min_abandonment_span_ms: DEFAULT_MIN_ABANDONMENT_SPAN_MS,
             min_abandonment_signals: DEFAULT_MIN_ABANDONMENT_SIGNALS,
+            min_generation_age_secs: DEFAULT_MIN_GENERATION_AGE_SECS,
+            min_generation_observations: DEFAULT_MIN_GENERATION_OBSERVATIONS,
+            min_generation_span_ms: DEFAULT_MIN_GENERATION_SPAN_MS,
+            max_generation_idle_cpu_percent: DEFAULT_MAX_GENERATION_IDLE_CPU_PERCENT,
+            max_generation_staleness_ms: DEFAULT_MAX_GENERATION_STALENESS_MS,
         }
     }
 }
@@ -560,6 +586,7 @@ impl Detector for IdleProcessTreeDetector {
                         root_children: members.root_children,
                     }),
                     abandonment: None,
+                    generation: None,
                 },
             });
             records.push(EvaluationRecord {
@@ -917,6 +944,306 @@ impl Detector for IdleAbandonmentDetector {
                 identity,
                 kind: self.kind(),
                 observed_at_ms: Some(coverage.latest_ms),
+                outcome: EvaluationOutcome::Reported { confidence },
+            });
+        }
+
+        findings::sort(&mut findings);
+        records.sort_by_key(|record| (record.identity, record.kind));
+        (findings, records)
+    }
+}
+
+/// Numeric parts of a recognized `X.Y.Z` version, for comparing generations.
+fn generation_version_numbers(version: &ExeVersion) -> Option<(u64, u64, u64)> {
+    let mut parts = version.0.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    parts.next().is_none().then_some((major, minor, patch))
+}
+
+/// Keeps only digits and dots, capped at 32 bytes (Q-05). No path or name.
+fn sanitize_generation_version(version: &ExeVersion) -> Option<String> {
+    let sanitized: String = version
+        .0
+        .chars()
+        .filter(|character| character.is_ascii_digit() || *character == '.')
+        .take(32)
+        .collect();
+    (!sanitized.is_empty()).then_some(sanitized)
+}
+
+#[derive(Default)]
+struct GenerationGroup {
+    versions: BTreeMap<(u64, u64, u64), String>,
+}
+
+/// The older-observed-executable-generation advisory detector.
+///
+/// Groups current-scan identities by family and owner, then reports members
+/// numerically below the newest version observed in their group. Every reported
+/// identity must also clear the age, idle and history gates. An observed version
+/// gap is evidence for review, never proof that a process is stale or safe to
+/// terminate.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExecutableGenerationDetector;
+
+impl Detector for ExecutableGenerationDetector {
+    fn kind(&self) -> FindingKind {
+        FindingKind::ExecutableGeneration
+    }
+
+    fn evaluate(
+        &self,
+        view: &EvaluationView<'_>,
+        config: &DetectorConfig,
+    ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+        let identities: BTreeSet<_> = view.provenance.keys().copied().collect();
+        let mut groups: BTreeMap<(String, Option<u32>), GenerationGroup> = BTreeMap::new();
+        for &identity in &identities {
+            let Some(record) = view.history.get(identity) else {
+                continue;
+            };
+            let Some(executable) = record.executable() else {
+                continue;
+            };
+            let Some(version) = executable.version.as_ref() else {
+                continue;
+            };
+            let Some(numbers) = generation_version_numbers(version) else {
+                continue;
+            };
+            let owner_uid = view.provenance[&identity].owner_uid;
+            let label = sanitize_generation_version(version).unwrap_or_default();
+            groups
+                .entry((executable.family_key.clone(), owner_uid))
+                .or_default()
+                .versions
+                .entry(numbers)
+                .or_insert(label);
+        }
+
+        let mut findings = Vec::new();
+        let mut records = Vec::with_capacity(identities.len());
+
+        for identity in identities {
+            let Some(record) = view.history.get(identity) else {
+                records.push(EvaluationRecord {
+                    identity,
+                    kind: self.kind(),
+                    observed_at_ms: None,
+                    outcome: EvaluationOutcome::Rejected(RejectionReason::NoHistoryRow),
+                });
+                continue;
+            };
+            let observed_at_ms = record
+                .observations()
+                .iter()
+                .filter(|observation| observation.timestamp_ms <= view.now_ms)
+                .map(|observation| observation.timestamp_ms)
+                .max();
+            let reject = |reason: RejectionReason, at: Option<u64>| EvaluationRecord {
+                identity,
+                kind: self.kind(),
+                observed_at_ms: at,
+                outcome: EvaluationOutcome::Rejected(reason),
+            };
+
+            if record.disappeared_at_ms.is_some() {
+                records.push(reject(RejectionReason::Disappeared, observed_at_ms));
+                continue;
+            }
+            if record.start_time_secs == 0 {
+                records.push(reject(
+                    RejectionReason::UnverifiableIdentity,
+                    observed_at_ms,
+                ));
+                continue;
+            }
+            if view.now_ms.saturating_sub(record.last_seen_ms) > config.max_generation_staleness_ms
+            {
+                records.push(reject(RejectionReason::StaleObservation, observed_at_ms));
+                continue;
+            }
+            let Some(newest_ms) = observed_at_ms else {
+                records.push(reject(RejectionReason::MissingOrFutureObservation, None));
+                continue;
+            };
+            if view.now_ms.saturating_sub(newest_ms) > config.max_generation_staleness_ms {
+                records.push(reject(RejectionReason::StaleObservation, Some(newest_ms)));
+                continue;
+            }
+            let Some(executable) = record.executable() else {
+                records.push(reject(
+                    RejectionReason::VersionUnrecognized,
+                    Some(newest_ms),
+                ));
+                continue;
+            };
+            let Some(version) = executable.version.as_ref() else {
+                records.push(reject(
+                    RejectionReason::VersionUnrecognized,
+                    Some(newest_ms),
+                ));
+                continue;
+            };
+            let Some(numbers) = generation_version_numbers(version) else {
+                records.push(reject(
+                    RejectionReason::VersionUnrecognized,
+                    Some(newest_ms),
+                ));
+                continue;
+            };
+            let report = advisory::assess(identity, view.provenance, view.session, view.monitor);
+            if report.state != ReportState::Reportable {
+                records.push(reject(
+                    RejectionReason::NotReportable(report.reasons),
+                    Some(newest_ms),
+                ));
+                continue;
+            }
+            let owner_uid = view.provenance[&identity].owner_uid;
+            let group = groups.get(&(executable.family_key.clone(), owner_uid));
+            let Some((newest_numbers, newer_version)) =
+                group.and_then(|group| group.versions.last_key_value())
+            else {
+                records.push(reject(
+                    RejectionReason::NoNewerGenerationObserved,
+                    Some(newest_ms),
+                ));
+                continue;
+            };
+            if group.is_none_or(|group| group.versions.len() < 2) || *newest_numbers <= numbers {
+                records.push(reject(
+                    RejectionReason::NoNewerGenerationObserved,
+                    Some(newest_ms),
+                ));
+                continue;
+            }
+            let age_secs = (view.now_ms / 1_000).saturating_sub(identity.1);
+            if age_secs < config.min_generation_age_secs {
+                records.push(reject(
+                    RejectionReason::InsufficientHistory,
+                    Some(newest_ms),
+                ));
+                continue;
+            }
+            let observations: Vec<_> = record
+                .observations()
+                .iter()
+                .filter(|observation| observation.timestamp_ms <= view.now_ms)
+                .collect();
+            let busy_at = observations
+                .iter()
+                .filter_map(|observation| {
+                    observation
+                        .cpu_usage_percent
+                        .map(|cpu| (observation.timestamp_ms, cpu))
+                })
+                .find(|(_, cpu)| !cpu.is_finite() || *cpu > config.max_generation_idle_cpu_percent)
+                .map(|(at, _)| at);
+            if let Some(at) = busy_at {
+                records.push(reject(RejectionReason::GenerationNotIdle, Some(at)));
+                continue;
+            }
+            let idle: Vec<_> = observations
+                .iter()
+                .filter(|observation| observation.cpu_usage_percent.is_some())
+                .collect();
+            if idle.len() < config.min_generation_observations {
+                records.push(reject(
+                    RejectionReason::InsufficientHistory,
+                    Some(newest_ms),
+                ));
+                continue;
+            }
+            let first_idle_ms = idle
+                .iter()
+                .map(|observation| observation.timestamp_ms)
+                .min()
+                .expect("idle observations are present");
+            let last_idle_ms = idle
+                .iter()
+                .map(|observation| observation.timestamp_ms)
+                .max()
+                .expect("idle observations are present");
+            if last_idle_ms.saturating_sub(first_idle_ms) < config.min_generation_span_ms {
+                records.push(reject(
+                    RejectionReason::InsufficientHistory,
+                    Some(last_idle_ms),
+                ));
+                continue;
+            }
+            if view.now_ms.saturating_sub(last_idle_ms) > config.max_generation_staleness_ms {
+                records.push(reject(
+                    RejectionReason::StaleObservation,
+                    Some(last_idle_ms),
+                ));
+                continue;
+            }
+
+            let older_version = sanitize_generation_version(version);
+            let mut evidence = FindingEvidence::from_record(record);
+            // The first CPU sample is a warm-up, so one missing sample is allowed.
+            let complete_history = evidence.cpu.as_ref().is_some_and(|cpu| {
+                cpu.valid_samples == evidence.sample_count
+                    || (cpu.valid_samples + 1 == evidence.sample_count
+                        && record
+                            .observations()
+                            .front()
+                            .is_some_and(|first| first.cpu_usage_percent.is_none()))
+            });
+            evidence.generation = Some(GenerationEvidence {
+                older_version: older_version.clone(),
+                newer_version: Some(newer_version.clone()),
+                version_recognized: true,
+                observed_versions: group.map_or(0, |group| group.versions.len() as u32),
+                newer_generation_seen: true,
+                executable_missing: executable.missing,
+                executable_replaced: executable.changed_at_ms.is_some(),
+                age_secs,
+                idle_ticks: idle.len() as u32,
+            });
+            let mut confidence = if complete_history {
+                Confidence::High
+            } else {
+                Confidence::Medium
+            };
+            if report.reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    ReportReason::MissingSessionEvidence
+                        | ReportReason::AncestryIncomplete
+                        | ReportReason::AncestryCycle
+                        | ReportReason::AncestryTooDeep
+                )
+            }) {
+                confidence = Confidence::Medium;
+            }
+            findings.push(AdvisoryFinding {
+                id: FindingId {
+                    pid: identity.0,
+                    start_time_secs: identity.1,
+                    kind: self.kind(),
+                },
+                confidence,
+                observed_at_ms: last_idle_ms,
+                explanation: format!(
+                    "pid {} observed version {} while version {} was observed in the same scan; idle across {} observations over {} s at age {} s; review this older generation",
+                    identity.0,
+                    older_version.as_deref().unwrap_or("unknown"),
+                    newer_version,
+                    idle.len(),
+                    last_idle_ms.saturating_sub(first_idle_ms) / 1_000,
+                    age_secs,
+                ),
+                evidence,
+            });
+            records.push(EvaluationRecord {
+                identity,
+                kind: self.kind(),
+                observed_at_ms: Some(last_idle_ms),
                 outcome: EvaluationOutcome::Reported { confidence },
             });
         }
@@ -3308,6 +3635,7 @@ mod tests {
                     detachment: None,
                     tree: None,
                     abandonment: None,
+                    generation: None,
                 },
             };
             let tree = bare();
@@ -3329,6 +3657,350 @@ mod tests {
         #[test]
         fn abandonment_kind_is_not_action_eligible() {
             assert!(!FindingKind::Abandoned.action_eligible());
+        }
+    }
+
+    mod generation_detector {
+        use super::tree_detector::{TIMES, snapshot};
+        use super::*;
+        use crate::exe_family::{
+            ExeVersion, ExecutableFamily, ExecutableObservation, ExecutableRole, LinkState,
+        };
+        use crate::provenance::ParentContext;
+        use crate::session::SessionEvidence;
+
+        const BASE_MS: u64 = 1_700_000_000_000;
+        const NOW_MS: u64 = BASE_MS + 120_001;
+        const START: u64 = 1_700_000_000 - 3_600;
+        const OLDER: (u32, u64) = (100, START);
+        const NEWER: (u32, u64) = (101, START);
+
+        type Tick = (
+            u64,
+            Vec<(f32, u64)>,
+            Vec<Option<ExecutableFamily>>,
+            Vec<bool>,
+        );
+
+        fn family(version: &str) -> ExecutableFamily {
+            ExecutableFamily {
+                program_key: "claude".into(),
+                install_key: Some("apps".into()),
+                version: Some(ExeVersion(version.into())),
+                role: ExecutableRole::Daemon,
+                link_state: LinkState::Direct,
+            }
+        }
+
+        fn families() -> Vec<Option<ExecutableFamily>> {
+            vec![Some(family("2.1.330")), Some(family("2.1.332"))]
+        }
+
+        fn idle_ticks(families: Vec<Option<ExecutableFamily>>) -> Vec<Tick> {
+            let count = families.len();
+            TIMES
+                .iter()
+                .map(|&offset| {
+                    (
+                        offset,
+                        vec![(0.1, 20); count],
+                        families.clone(),
+                        vec![false; count],
+                    )
+                })
+                .collect()
+        }
+
+        fn history(members: &[(u32, u64)], ticks: &[Tick]) -> ProcessHistory {
+            let mut h = ProcessHistory::new();
+            for &(offset, ref values, ref families, ref missing) in ticks {
+                let time = BASE_MS + offset;
+                let processes: Vec<_> = members
+                    .iter()
+                    .zip(values)
+                    .map(|(&identity, &(cpu, memory))| snapshot(identity, cpu, memory))
+                    .collect();
+                h.record_scan(time, &processes);
+                let observations: BTreeMap<_, _> = members
+                    .iter()
+                    .zip(families)
+                    .zip(missing)
+                    .filter_map(|((&identity, family), &missing)| {
+                        family.as_ref().map(|family| {
+                            (
+                                identity,
+                                ExecutableObservation {
+                                    family: family.clone(),
+                                    missing,
+                                    replaced: false,
+                                },
+                            )
+                        })
+                    })
+                    .collect();
+                h.observe_executables(time, &observations);
+            }
+            h
+        }
+
+        fn row(identity: (u32, u64)) -> ProcessProvenance {
+            ProcessProvenance {
+                pid: identity.0,
+                start_time_secs: identity.1,
+                executable: None,
+                program: Some("claude".into()),
+                owner_uid: Some(501),
+                parent: ParentContext::NoParent,
+            }
+        }
+
+        fn scan(rows: Vec<ProcessProvenance>) -> BTreeMap<(u32, u64), ProcessProvenance> {
+            rows.into_iter().map(|row| (row.identity(), row)).collect()
+        }
+
+        fn session(members: &[(u32, u64)]) -> BTreeMap<(u32, u64), SessionEvidence> {
+            members
+                .iter()
+                .map(|&identity| {
+                    (
+                        identity,
+                        SessionEvidence {
+                            pid: identity.0,
+                            start_time_secs: identity.1,
+                            pgrp: Some(1),
+                            session: Some(1),
+                            tty: Some(0),
+                            tpgid: Some(1),
+                        },
+                    )
+                })
+                .collect()
+        }
+
+        fn evaluate(
+            h: &ProcessHistory,
+            rows: &BTreeMap<(u32, u64), ProcessProvenance>,
+            s: &BTreeMap<(u32, u64), SessionEvidence>,
+            now_ms: u64,
+        ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+            let view = EvaluationView {
+                history: h,
+                provenance: rows,
+                session: s,
+                monitor: None,
+                now_ms,
+            };
+            ExecutableGenerationDetector.evaluate(&view, &DetectorConfig::default())
+        }
+
+        type Fixture = (
+            ProcessHistory,
+            BTreeMap<(u32, u64), ProcessProvenance>,
+            BTreeMap<(u32, u64), SessionEvidence>,
+        );
+
+        fn fixture() -> Fixture {
+            let members = [OLDER, NEWER];
+            let h = history(&members, &idle_ticks(families()));
+            let rows = scan(vec![row(OLDER), row(NEWER)]);
+            (h, rows, session(&members))
+        }
+
+        fn rejection(
+            records: &[EvaluationRecord],
+            identity: (u32, u64),
+        ) -> Option<&RejectionReason> {
+            records
+                .iter()
+                .find(|record| record.identity == identity)
+                .and_then(|record| match &record.outcome {
+                    EvaluationOutcome::Rejected(reason) => Some(reason),
+                    EvaluationOutcome::Reported { .. } => None,
+                })
+        }
+
+        #[test]
+        fn generation_fixture_flags_the_older_version() {
+            let (h, rows, s) = fixture();
+            let (findings, records) = evaluate(&h, &rows, &s, NOW_MS);
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let finding = &findings[0];
+            assert_eq!(finding.id.identity(), OLDER);
+            assert_eq!(finding.id.kind, FindingKind::ExecutableGeneration);
+            assert_eq!(finding.confidence, Confidence::High);
+            let generation = finding.evidence.generation.as_ref().unwrap();
+            assert_eq!(generation.older_version.as_deref(), Some("2.1.330"));
+            assert_eq!(generation.newer_version.as_deref(), Some("2.1.332"));
+            assert!(generation.version_recognized);
+            assert_eq!(generation.observed_versions, 2);
+            assert!(generation.newer_generation_seen);
+            assert!(!generation.executable_missing);
+            assert!(!generation.executable_replaced);
+            assert_eq!(generation.age_secs, 3_720);
+            assert_eq!(generation.idle_ticks, 6);
+            assert!(finding.explanation.contains("observed"));
+            assert!(!finding.explanation.contains("claude"));
+            assert_eq!(records.len(), 2);
+            assert_eq!(
+                rejection(&records, NEWER),
+                Some(&RejectionReason::NoNewerGenerationObserved)
+            );
+        }
+
+        #[test]
+        fn fresh_daemon_and_spare_produce_no_worker_or_generation_finding() {
+            // Worker half of this name arrives with STAGE-04; only generation is checked here.
+            let members = [(100, 1_700_000_000), (101, 1_700_000_000)];
+            let h = history(&members, &idle_ticks(families()));
+            let rows = scan(vec![row(members[0]), row(members[1])]);
+            let (findings, records) = evaluate(&h, &rows, &session(&members), NOW_MS);
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, members[0]),
+                Some(&RejectionReason::InsufficientHistory)
+            );
+        }
+
+        #[test]
+        fn side_by_side_versions_are_not_reported_when_missing_the_newest() {
+            let members = [OLDER, NEWER];
+            let h = history(&members, &idle_ticks(families()));
+            let rows = scan(vec![row(OLDER)]);
+            let (findings, records) = evaluate(&h, &rows, &session(&[OLDER]), NOW_MS);
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, OLDER),
+                Some(&RejectionReason::NoNewerGenerationObserved)
+            );
+        }
+
+        #[test]
+        fn busy_older_generation_is_rejected() {
+            let members = [OLDER, NEWER];
+            let mut ticks = idle_ticks(families());
+            ticks[3].1[0] = (1.01, 20);
+            let h = history(&members, &ticks);
+            let rows = scan(vec![row(OLDER), row(NEWER)]);
+            let (findings, records) = evaluate(&h, &rows, &session(&members), NOW_MS);
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, OLDER),
+                Some(&RejectionReason::GenerationNotIdle)
+            );
+        }
+
+        #[test]
+        fn unrecognized_version_is_rejected() {
+            let members = [OLDER, NEWER];
+            let mut versions = families();
+            versions[0] = Some({
+                let mut unrecognized = family("2.1.330");
+                unrecognized.version = None;
+                unrecognized
+            });
+            let h = history(&members, &idle_ticks(versions));
+            let rows = scan(vec![row(OLDER), row(NEWER)]);
+            let (findings, records) = evaluate(&h, &rows, &session(&members), NOW_MS);
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, OLDER),
+                Some(&RejectionReason::VersionUnrecognized)
+            );
+
+            let mut malformed = families();
+            malformed[0] = Some(family("v2.1.330-beta"));
+            let h = history(&members, &idle_ticks(malformed));
+            let rows = scan(vec![row(OLDER), row(NEWER)]);
+            let (findings, records) = evaluate(&h, &rows, &session(&members), NOW_MS);
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, OLDER),
+                Some(&RejectionReason::VersionUnrecognized)
+            );
+        }
+
+        #[test]
+        fn missing_executable_flag_is_evidence_only() {
+            let members = [OLDER, NEWER];
+            let mut ticks = idle_ticks(families());
+            for tick in &mut ticks {
+                tick.3[0] = true;
+            }
+            let h = history(&members, &ticks);
+            let rows = scan(vec![row(OLDER), row(NEWER)]);
+            let (findings, _) = evaluate(&h, &rows, &session(&members), NOW_MS);
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert!(
+                findings[0]
+                    .evidence
+                    .generation
+                    .as_ref()
+                    .unwrap()
+                    .executable_missing
+            );
+
+            let alone = scan(vec![row(OLDER)]);
+            let (findings, _) = evaluate(&h, &alone, &session(&[OLDER]), NOW_MS);
+            assert!(
+                findings.is_empty(),
+                "a missing executable alone is no finding"
+            );
+
+            let mut replaced_ticks = idle_ticks(families());
+            let mut changed = family("2.1.330");
+            changed.install_key = Some("other".into());
+            replaced_ticks[1].2[0] = Some(changed);
+            replaced_ticks[2].2[0] = Some(family("2.1.330"));
+            let h = history(&members, &replaced_ticks);
+            let (findings, _) = evaluate(&h, &rows, &session(&members), NOW_MS);
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let generation = findings[0].evidence.generation.as_ref().unwrap();
+            assert!(generation.executable_replaced);
+            assert_eq!(generation.older_version.as_deref(), Some("2.1.330"));
+        }
+
+        #[test]
+        fn pid_reuse_does_not_inherit_a_generation() {
+            let reused = (100, START + 1);
+            let members = [OLDER, reused];
+            let h = history(
+                &members,
+                &idle_ticks(vec![Some(family("2.1.330")), Some(family("2.1.332"))]),
+            );
+            let rows = scan(vec![row(reused)]);
+            let (findings, records) = evaluate(&h, &rows, &session(&[reused]), NOW_MS);
+            assert!(findings.is_empty(), "{findings:?}");
+            assert!(records.iter().all(|record| record.identity == reused));
+            assert_eq!(
+                rejection(&records, reused),
+                Some(&RejectionReason::NoNewerGenerationObserved)
+            );
+        }
+
+        #[test]
+        fn generation_rejection_reasons_are_named() {
+            let (h, rows, s) = fixture();
+            let (_, records) = evaluate(&h, &rows, &s, NOW_MS);
+            assert_eq!(
+                rejection(&records, NEWER),
+                Some(&RejectionReason::NoNewerGenerationObserved)
+            );
+
+            let (h, _, _) = fixture();
+            let (_, records) = evaluate(&h, &rows, &s, NOW_MS - 3_600_000);
+            assert_eq!(
+                rejection(&records, OLDER),
+                Some(&RejectionReason::MissingOrFutureObservation)
+            );
+
+            let young = [(100, 1_700_000_000), NEWER];
+            let h = history(&young, &idle_ticks(families()));
+            let rows = scan(vec![row(young[0]), row(NEWER)]);
+            let (_, records) = evaluate(&h, &rows, &session(&young), NOW_MS);
+            assert_eq!(
+                rejection(&records, young[0]),
+                Some(&RejectionReason::InsufficientHistory)
+            );
         }
     }
 }
