@@ -728,13 +728,17 @@ impl Detector for IdleAbandonmentDetector {
                 .filter(|tick| tick.summed_cpu_percent.is_some())
                 .map(|tick| tick.timestamp_ms)
                 .collect();
-            let busy_at = complete_ticks.iter().rev().find(|&&at| {
+            let busy_at = coverage.ticks.iter().rev().find(|tick| {
                 members.identities.iter().any(|member| {
-                    cpu_at(view, *member, at).is_some_and(|cpu| cpu > config.max_idle_cpu_percent)
+                    cpu_at(view, *member, tick.timestamp_ms)
+                        .is_some_and(|cpu| cpu > config.max_idle_cpu_percent)
                 })
             });
-            if let Some(&at) = busy_at {
-                records.push(reject(RejectionReason::BusyDescendant, Some(at)));
+            if let Some(tick) = busy_at {
+                records.push(reject(
+                    RejectionReason::BusyDescendant,
+                    Some(tick.timestamp_ms),
+                ));
                 continue;
             }
 
@@ -2811,6 +2815,21 @@ mod tests {
             s: &BTreeMap<(u32, u64), SessionEvidence>,
         ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
             evaluate_at(h, rows, s, now_ms())
+        }
+
+        #[test]
+        fn busy_member_on_incomplete_tick_rejects_tree() {
+            let mut ticks = shifted(idle_ticks(&memories()));
+            let last = ticks.last_mut().unwrap();
+            last.1[2].0 = 85.0;
+            last.1[3].0 = f32::NAN;
+            let h = history(&samples(CHANGE_AT), &ticks, CHANGE_AT);
+            let (findings, records) = evaluate(&h, &provenance_rows(), &sessions());
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::BusyDescendant)
+            );
         }
 
         #[test]
