@@ -89,8 +89,10 @@ pub struct Explanation {
     pub query: ExplanationQuery,
     /// Resolution against the cached process scan.
     pub resolution: Resolution,
-    /// Report verdict with its reasons.
-    pub report: ReportVerdict,
+    /// Report verdict with its reasons. `None` when the tick holds no
+    /// assessment for the query, as for a query that did not resolve to one
+    /// process.
+    pub report: Option<ReportVerdict>,
     /// One entry per detector, sorted by finding kind.
     pub evaluations: Vec<DetectorEvaluation>,
     /// One entry per reported finding for the resolved identity, sorted by

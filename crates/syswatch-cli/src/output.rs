@@ -261,26 +261,27 @@ pub fn render_explain(response: &Response, now_ms: u64) -> Result<String, String
         Resolution::StartTimeMismatch => "resolution: start time mismatch".to_owned(),
         Resolution::NotObserved => "resolution: not observed".to_owned(),
     };
-    let reasons = if explanation.report.reasons.is_empty() {
-        "none".to_owned()
-    } else {
-        explanation
-            .report
-            .reasons
-            .iter()
-            .map(report_reason_text)
-            .collect::<Vec<_>>()
-            .join(", ")
+    let report = match &explanation.report {
+        Some(verdict) => {
+            let reasons = if verdict.reasons.is_empty() {
+                "none".to_owned()
+            } else {
+                verdict
+                    .reasons
+                    .iter()
+                    .map(report_reason_text)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let state = match verdict.state {
+                ReportState::Reportable => "reportable",
+                ReportState::Suppressed => "suppressed",
+            };
+            format!("report: {state}; reasons: {reasons}")
+        }
+        None => "report: unavailable; no assessment for this query".to_owned(),
     };
-    let state = match explanation.report.state {
-        ReportState::Reportable => "reportable",
-        ReportState::Suppressed => "suppressed",
-    };
-    let mut lines = vec![
-        identity,
-        resolution,
-        format!("report: {state}; reasons: {reasons}"),
-    ];
+    let mut lines = vec![identity, resolution, report];
     for evaluation in &explanation.evaluations {
         lines.push(format!(
             "detector: {} -> {}",
@@ -993,7 +994,7 @@ mod tests {
     fn explain(
         query: ExplanationQuery,
         resolution: Resolution,
-        report: ReportVerdict,
+        report: Option<ReportVerdict>,
         evaluations: Vec<DetectorEvaluation>,
         dispositions: Vec<Disposition>,
     ) -> Response {
@@ -1017,10 +1018,7 @@ mod tests {
                 start_time_secs: None,
             },
             Resolution::NotObserved,
-            ReportVerdict {
-                state: ReportState::Suppressed,
-                reasons: vec![ReportReason::UnverifiableIdentity],
-            },
+            None,
             Vec::new(),
             Vec::new(),
         );
@@ -1029,7 +1027,7 @@ mod tests {
             concat!(
                 "Explanation: pid 99 (no start supplied)\n",
                 "resolution: not observed\n",
-                "report: suppressed; reasons: unverifiable identity\n",
+                "report: unavailable; no assessment for this query\n",
                 "disposition: not reported\n",
                 "Review suggestion only, not proof of abandonment or permission to terminate."
             )
@@ -1047,13 +1045,13 @@ mod tests {
                 pid: 42,
                 start_time_secs: 1_700_000_000,
             },
-            ReportVerdict {
+            Some(ReportVerdict {
                 state: ReportState::Reportable,
                 reasons: vec![
                     ReportReason::MonitorProcess,
                     ReportReason::AncestryIncomplete,
                 ],
-            },
+            }),
             vec![
                 DetectorEvaluation {
                     kind: FindingKind::Cpu,
@@ -1098,10 +1096,7 @@ mod tests {
                 start_time_secs: Some(7),
             },
             Resolution::StartTimeMismatch,
-            ReportVerdict {
-                state: ReportState::Suppressed,
-                reasons: Vec::new(),
-            },
+            None,
             Vec::new(),
             Vec::new(),
         );
@@ -1112,9 +1107,10 @@ mod tests {
         );
         assert!(!rendered.contains("not observed"), "{rendered}");
         assert!(
-            rendered.contains("report: suppressed; reasons: none"),
+            rendered.contains("report: unavailable; no assessment for this query"),
             "{rendered}"
         );
+        assert!(!rendered.contains("reportable"), "{rendered}");
     }
 
     #[test]

@@ -421,10 +421,8 @@ fn explanation_is_served_for_a_reported_detached_finding() {
     );
     assert!(reply.contains(&finding.id.reference()), "{reply}");
     assert!(reply.contains("\"outcome\":{\"reported\""), "{reply}");
-    assert!(
-        reply.contains("\"report\":{\"state\":\"reportable\""),
-        "{reply}"
-    );
+    // The seeded scan carries no report assessment, so none is invented.
+    assert!(reply.contains("\"report\":null"), "{reply}");
     server.shutdown().unwrap();
 }
 
@@ -443,6 +441,7 @@ fn explanation_is_served_for_an_unobserved_pid_without_finding_data() {
         "{reply}"
     );
     assert!(reply.contains("\"evaluations\":[]"), "{reply}");
+    assert!(reply.contains("\"report\":null"), "{reply}");
     assert!(reply.contains("\"dispositions\":[]"), "{reply}");
     assert!(!reply.contains("\"detachment\""), "{reply}");
     assert!(!reply.contains("\"kind\":\"served\""), "{reply}");
