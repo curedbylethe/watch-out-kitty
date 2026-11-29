@@ -749,12 +749,19 @@ impl Detector for IdleAbandonmentDetector {
                 ParentContext::Resolved {
                     pid,
                     start_time_secs,
-                } => Some((pid, start_time_secs)),
+                } if start_time_secs != 0 => Some((pid, start_time_secs)),
                 _ => None,
             };
             let previous_identity = record.previous_parent_identity;
             let changed = parent_changed_at_ms.is_some()
-                && previous_identity.is_some_and(|parent| Some(parent) != current_parent);
+                && previous_identity.is_some_and(|parent| match row.parent {
+                    ParentContext::Resolved {
+                        pid,
+                        start_time_secs,
+                    } if start_time_secs != 0 => (pid, start_time_secs) != parent,
+                    ParentContext::PidOnly(pid) => pid != parent.0,
+                    _ => false,
+                });
             // A PID-only or absent parent cannot prove that an identity vanished.
             let disappeared = record.previous_parent_disappeared
                 && previous_identity.is_some_and(|parent| !view.provenance.contains_key(&parent))
@@ -2804,6 +2811,19 @@ mod tests {
             s: &BTreeMap<(u32, u64), SessionEvidence>,
         ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
             evaluate_at(h, rows, s, now_ms())
+        }
+
+        #[test]
+        fn unresolved_same_parent_does_not_prove_change() {
+            let h = history(
+                &samples(CHANGE_AT),
+                &shifted(idle_ticks(&memories())),
+                CHANGE_AT,
+            );
+            let mut rows = provenance_rows();
+            rows.get_mut(&HOST).unwrap().parent = ParentContext::PidOnly(50);
+            let (findings, _) = evaluate(&h, &rows, &sessions());
+            assert!(findings.is_empty(), "{findings:?}");
         }
 
         #[test]
