@@ -33,8 +33,8 @@ resident bytes are a plain sum, not reclaimable memory. Before the daemon serves
 suggestions, `suppress_overlaps` drops nested tree findings, drops a tree whose
 root or ancestor has an abandonment finding, and drops individual memory
 findings under a reported tree. The detector runs on process-sampling
-ticks alongside the idle-memory, detached-context and abandonment detectors; a
-request serves the cached result and never recomputes it. See [Measurement semantics](measurements.md)
+ticks alongside the idle-memory, detached-context, abandonment and executable
+generation detectors; a request serves the cached result and never recomputes it. See [Measurement semantics](measurements.md)
 for thresholds and evidence fields.
 
 ## Abandonment detector
@@ -53,6 +53,22 @@ It is advisory only and never action-eligible; only `memory` is. Its evidence is
 aggregate counts and bytes, with no member identities, names, paths, argv or
 environment data.
 
+## Generation detector
+
+`ExecutableGenerationDetector` in `detector.rs` compares families observed in one
+scan. Executable paths are resolved once by the daemon into sanitized family
+keys, versions and roles; those values are stored per identity in bounded history
+and never cross the socket. The detector groups current-scan identities by family
+and owner UID, requires two distinct recognized versions in the group, and
+reports identities numerically below the newest observed version. Each candidate
+must also be at least 3 600 seconds old, have at least six valid observations
+spanning 120 000 milliseconds, stay at or below 1.0% CPU on every retained tick,
+and have a newest supporting observation within 30 000 milliseconds. Missing or
+replaced executable flags attach to an otherwise qualifying finding only.
+Evidence carries version strings sanitized to digits and dots and capped at 32
+bytes; versions describe what was observed, never an installed or latest release.
+The kind is advisory only and never action-eligible.
+
 ## Module map
 
 | Path | Contents |
@@ -63,7 +79,7 @@ environment data.
 | `crates/syswatch-core/src/exe_family.rs` | Sanitized executable family, version and role identification |
 | `crates/syswatch-core/src/session.rs` | Collector advisory terminal and session evidence |
 | `crates/syswatch-core/src/config.rs` | Validated monitoring intervals |
-| `crates/syswatch-core/src/detector.rs` | Advisory idle memory, detached-context, idle-process-tree and idle-abandonment detectors |
+| `crates/syswatch-core/src/detector.rs` | Advisory idle memory, detached-context, idle-process-tree, idle-abandonment and executable-generation detectors |
 | `crates/syswatch-core/src/tree.rs` | Validated process forest, subtree traversal, coverage and overlap suppression |
 | `crates/syswatch-core/src/findings.rs` | Advisory findings, evidence, and cached suggestions payload |
 | `crates/syswatch-core/src/advisory.rs` | Read-only report eligibility and attachment verdicts from one scan's evidence |
@@ -78,7 +94,7 @@ environment data.
 | `crates/syswatch-core/src/preflight.rs` | Dry-run process-action assessment and preview |
 | `crates/syswatch-core/src/action.rs` | Typed action service; requests one SIGTERM after a fresh allowed preflight |
 | `crates/syswatch-core/src/alerts.rs` | Alert eligibility policy with a fixed cooldown |
-| `crates/syswatch-core/src/protocol.rs` | Protocol version 4: monitoring, dismiss and explain are read-only or non-action requests; close requests are the only action requests |
+| `crates/syswatch-core/src/protocol.rs` | Protocol version 5: monitoring, dismiss and explain are read-only or non-action requests; close requests are the only action requests |
 | `crates/syswatch-core/src/update.rs` | Release tag comparison and the one-key dismissal state file |
 | `crates/syswatch-core/examples/snapshot.rs` | One-time snapshot example |
 | `crates/syswatch-core/examples/tree_bench.rs` | Synthetic tree evaluation timing harness |
