@@ -224,7 +224,7 @@ fn close_rejects_selectors_and_flags_before_connecting() {
 fn close_without_a_terminal_aborts_before_any_request() {
     let dir = TempDir::new();
 
-    let output = run_cli(&socket_path(&dir), &["close", "42-1-cpu"]);
+    let output = run_cli(&socket_path(&dir), &["close", "42-1-memory"]);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

@@ -1119,6 +1119,29 @@ mod tests {
     }
 
     #[test]
+    fn tree_finding_wire_shape_is_stable() {
+        use crate::{CpuActivity, FindingKind, TreeEvidence};
+        let mut tree = finding(42);
+        tree.id.kind = FindingKind::MemoryTree;
+        tree.evidence.cpu = Some(CpuActivity {
+            max_percent: 1.0,
+            mean_percent: 0.5,
+            valid_samples: 2,
+        });
+        tree.evidence.tree = Some(TreeEvidence {
+            member_count: 7,
+            root_children: 2,
+        });
+        let response = Response::suggestions(Some(&suggestions(vec![tree])));
+        let json = encode_line(&response).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"suggestions","version":3,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"tree"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200},"tree":{"member_count":7,"root_children":2}}}]}"#
+        );
+        assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);
+    }
+
+    #[test]
     fn not_found_has_a_stable_wire_string() {
         let json = encode_line(&ErrorCode::NotFound).unwrap();
         assert_eq!(json, r#""not_found""#);

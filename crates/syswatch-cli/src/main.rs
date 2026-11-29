@@ -171,10 +171,11 @@ fn run_close(reference: syswatch_core::findings::FindingId) -> i32 {
 
     // Courtesy only: the core preflight denial is the guard. Refuse here so no
     // request is sent for a kind that can never authorize a signal.
-    if reference.kind == syswatch_core::findings::FindingKind::Detached {
+    if !matches!(reference.kind, syswatch_core::findings::FindingKind::Memory) {
         eprintln!(
-            "wok: close refuses {}; detached findings are advisory only",
-            reference.reference()
+            "wok: close refuses {}; {} findings are advisory only",
+            reference.reference(),
+            reference.kind
         );
         return 2;
     }
@@ -317,13 +318,14 @@ fn dismiss_at(
 
 #[cfg(test)]
 mod tests {
-    use super::{confirmed, dismiss_at, dismiss_update};
+    use super::{confirmed, dismiss_at, dismiss_update, run_close};
     use std::{
         fs,
         path::{Path, PathBuf},
     };
     use syswatch_core::{
         AggregateSnapshot, MemorySnapshot,
+        findings::{FindingId, FindingKind},
         protocol::{PROTOCOL_VERSION, Response},
         update::{STATE_VERSION_KEY, Version, load_state},
     };
@@ -419,6 +421,18 @@ mod tests {
         .unwrap_err();
         assert!(!error.is_empty(), "{error}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_refuses_tree_reference_before_prompt_or_signal() {
+        // Tests have no terminal and no daemon, so reaching either stage would
+        // return a different code or request a signal.
+        let reference = FindingId {
+            pid: 42,
+            start_time_secs: 5,
+            kind: FindingKind::MemoryTree,
+        };
+        assert_eq!(run_close(reference), 2);
     }
 
     #[test]
