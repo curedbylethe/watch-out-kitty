@@ -576,21 +576,6 @@ impl Detector for IdleProcessTreeDetector {
     }
 }
 
-/// The parent identity in use just before a recorded parent change.
-///
-/// A reused PID is a different identity, so only the newest history record
-/// that started at or before the change can be the parent whose loss is claimed.
-fn previous_parent(
-    history: &ProcessHistory,
-    pid: u32,
-    changed_at_ms: u64,
-) -> Option<&ProcessRecord> {
-    history
-        .iter()
-        .filter(|record| record.pid == pid && record.first_seen_ms < changed_at_ms)
-        .max_by_key(|record| record.first_seen_ms)
-}
-
 /// Finite CPU sample for one member at one aligned tick.
 fn cpu_at(view: &EvaluationView<'_>, identity: (u32, u64), at_ms: u64) -> Option<f32> {
     view.history
@@ -767,14 +752,11 @@ impl Detector for IdleAbandonmentDetector {
                 } => Some((pid, start_time_secs)),
                 _ => None,
             };
-            let previous = parent_changed_at_ms
-                .zip(previous_parent_pid)
-                .and_then(|(at, pid)| previous_parent(view.history, pid, at));
-            let previous_identity = previous.map(ProcessRecord::identity);
+            let previous_identity = record.previous_parent_identity;
             let changed = parent_changed_at_ms.is_some()
                 && previous_identity.is_some_and(|parent| Some(parent) != current_parent);
             // A PID-only or absent parent cannot prove that an identity vanished.
-            let disappeared = previous.is_some_and(|parent| parent.disappeared_at_ms.is_some())
+            let disappeared = record.previous_parent_disappeared
                 && previous_identity.is_some_and(|parent| !view.provenance.contains_key(&parent))
                 && current_parent.is_some();
             let low_activity = complete_ticks.len() >= config.min_abandonment_ticks
@@ -2821,6 +2803,33 @@ mod tests {
         }
 
         #[test]
+        fn parent_eviction_preserves_lifecycle_evidence() {
+            let mut h = history(
+                &samples(CHANGE_AT),
+                &shifted(idle_ticks(&memories())),
+                CHANGE_AT,
+            );
+            for (time, values) in shifted(idle_ticks(&memories())) {
+                let processes: Vec<_> = samples(CHANGE_AT)
+                    .iter()
+                    .zip(values)
+                    .skip(1)
+                    .map(
+                        |(&(identity, _, parent, _, _), (cpu, memory))| ProcessSnapshot {
+                            parent_pid: parent,
+                            ..snapshot(identity, cpu, memory)
+                        },
+                    )
+                    .collect();
+                h.record_scan(time + 700_000, &processes);
+            }
+            assert!(h.get(OLD_PARENT).is_none());
+            let (findings, _) =
+                evaluate_at(&h, &provenance_rows(), &sessions(), now_ms() + 700_000);
+            assert_eq!(findings.len(), 1, "{findings:?}");
+        }
+
+        #[test]
         fn stale_reparented_tree_is_reported() {
             let h = history(
                 &samples(CHANGE_AT),
@@ -3006,11 +3015,6 @@ mod tests {
             let rows = provenance_rows();
             let (findings, records) = evaluate(&h, &rows, &sessions());
 
-            let claimed_at = TIMES[CHANGE_AT] + SHIFT_MS;
-            assert_eq!(
-                previous_parent(&h, 50, claimed_at).map(ProcessRecord::identity),
-                Some(OLD_PARENT)
-            );
             assert!(findings.is_empty(), "{findings:?}");
             assert_eq!(
                 rejection(&records, HOST),
