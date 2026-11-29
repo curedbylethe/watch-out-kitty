@@ -3,10 +3,10 @@
 //! Every edge comes from `ParentContext::Resolved` with a parent identity
 //! present in the same scan. `PidOnly`, `NoParent`, missing parents, cycles and
 //! zero start times are never linked: a subtree truncates at such a boundary
-//! instead of inventing a member. Ancestry walking reuses the 32-link cap from
-//! [`crate::eligibility::MAX_ANCESTRY_DEPTH`]; subtree traversal uses an
-//! explicit stack and a shared visited set, so each node is visited at most
-//! once across all roots.
+//! instead of inventing a member. The forest also truncates at interactive,
+//! privileged and monitor children. Ancestry walking reuses the 32-link cap
+//! from [`crate::eligibility::MAX_ANCESTRY_DEPTH`]; subtree traversal uses an
+//! explicit stack and a visited set.
 //!
 //! Memory from a traversal is a plain sum over member processes. It is never
 //! de-duplicated and is not reclaimable memory.
@@ -260,10 +260,22 @@ pub fn suppress_overlaps(
 }
 
 /// Builds the children index once from one scan's validated parent edges.
-pub fn build_forest(scan: &BTreeMap<(u32, u64), ProcessProvenance>) -> TreeForest {
+pub fn build_forest(
+    scan: &BTreeMap<(u32, u64), ProcessProvenance>,
+    session: &BTreeMap<(u32, u64), SessionEvidence>,
+    monitor: Option<(u32, u64)>,
+) -> TreeForest {
     let nodes: BTreeSet<(u32, u64)> = scan.keys().copied().filter(|id| id.1 != 0).collect();
     let mut edges: BTreeMap<(u32, u64), (u32, u64)> = BTreeMap::new();
     for (&child, row) in scan {
+        if Some(child) == monitor
+            || row.owner_uid.is_some_and(|uid| uid < SYSTEM_UID_THRESHOLD)
+            || session
+                .get(&child)
+                .is_some_and(|evidence| evidence.terminal() == TerminalEvidence::Present)
+        {
+            continue;
+        }
         let ParentContext::Resolved {
             pid,
             start_time_secs,
@@ -642,7 +654,7 @@ mod tests {
             ),
         ]);
         let session = sessions(vec![absent_session()]);
-        let forest = build_forest(&scan);
+        let forest = build_forest(&scan, &session, None);
         let roots = select_roots(&scan, &session, None);
         assert_eq!(roots, vec![(10, 1)]);
 
@@ -673,7 +685,7 @@ mod tests {
             user(13, 2, parent),
         ]);
         let session = sessions(vec![absent_session()]);
-        let forest = build_forest(&scan);
+        let forest = build_forest(&scan, &session, None);
         assert_eq!(select_roots(&scan, &session, None), vec![(10, 1)]);
 
         let members =
@@ -694,7 +706,7 @@ mod tests {
             user(11, 2, ParentContext::PidOnly(10)),
         ]);
         let session = sessions(vec![absent_session()]);
-        let forest = build_forest(&scan);
+        let forest = build_forest(&scan, &session, None);
         let roots = select_roots(&scan, &session, None);
         assert_eq!(roots, vec![(10, 1), (11, 2)]);
 
@@ -712,7 +724,7 @@ mod tests {
             user(11, 2, ParentContext::NoParent),
         ]);
         let session = sessions(vec![absent_session()]);
-        let forest = build_forest(&scan);
+        let forest = build_forest(&scan, &session, None);
         assert_eq!(select_roots(&scan, &session, None), vec![(10, 1), (11, 2)]);
         for root in [(10, 1), (11, 2)] {
             let members = traverse(&forest, root, &BTreeMap::new(), &BTreeSet::new())
@@ -742,7 +754,7 @@ mod tests {
             ),
         ]);
         let session = sessions(vec![absent_session()]);
-        let forest = build_forest(&scan);
+        let forest = build_forest(&scan, &session, None);
         assert!(select_roots(&scan, &session, None).is_empty());
         assert!(forest.children.is_empty());
         for identity in [(1, 1), (2, 1)] {
@@ -767,7 +779,7 @@ mod tests {
             ),
         ]);
         let session = sessions(vec![absent_session()]);
-        let forest = build_forest(&scan);
+        let forest = build_forest(&scan, &session, None);
         assert_eq!(select_roots(&scan, &session, None), vec![(11, 2)]);
         assert!(ancestry(&scan, (11, 2)).is_empty());
         assert!(traverse(&forest, (10, 0), &BTreeMap::new(), &BTreeSet::new()).is_none());
@@ -799,7 +811,7 @@ mod tests {
             ),
         ]);
         let session = sessions(vec![absent_session()]);
-        let forest = build_forest(&scan);
+        let forest = build_forest(&scan, &session, None);
         assert_eq!(select_roots(&scan, &session, None), vec![(10, 1), (10, 9)]);
         for (root, child) in [((10, 1), (11, 2)), ((10, 9), (11, 8))] {
             let members = traverse(&forest, root, &BTreeMap::new(), &BTreeSet::new())
@@ -822,6 +834,36 @@ mod tests {
             evidence(30, 3, Some(0)),
         ]);
         assert_eq!(select_roots(&scan, &session, None), vec![(30, 3)]);
+    }
+
+    #[test]
+    fn forest_truncates_at_interactive_privileged_and_monitor_children() {
+        let parent = ParentContext::Resolved {
+            pid: 10,
+            start_time_secs: 1,
+        };
+        let scan = scan(vec![
+            user(10, 1, ParentContext::NoParent),
+            user(20, 2, parent.clone()),
+            user(30, 3, parent.clone()),
+            provenance(40, 4, Some(0), parent.clone(), "worker"),
+            user(50, 5, parent),
+        ]);
+        let session = sessions(vec![
+            evidence(10, 1, Some(0)),
+            evidence(20, 2, Some(1)),
+            evidence(30, 3, Some(0)),
+            evidence(50, 5, Some(0)),
+        ]);
+        let forest = build_forest(&scan, &session, Some((30, 3)));
+        assert_eq!(
+            select_roots(&scan, &session, Some((30, 3))),
+            vec![(10, 1)]
+        );
+        let members = traverse(&forest, (10, 1), &BTreeMap::new(), &BTreeSet::new())
+            .expect("root in forest");
+        assert_eq!(members.identities, vec![(10, 1), (50, 5)]);
+        assert_eq!(members.root_children, 1);
     }
 
     #[test]
@@ -848,7 +890,7 @@ mod tests {
             ),
         ]);
         let session = sessions(vec![absent_session()]);
-        let forest = build_forest(&scan);
+        let forest = build_forest(&scan, &session, None);
         assert_eq!(select_roots(&scan, &session, None), vec![(100, 2)]);
         let members =
             traverse(&forest, (100, 2), &BTreeMap::new(), &BTreeSet::new()).expect("promoted root");
@@ -917,7 +959,7 @@ mod tests {
         }
         let scan = scan(rows);
         let session = sessions(vec![absent_session()]);
-        let forest = build_forest(&scan);
+        let forest = build_forest(&scan, &session, None);
         assert_eq!(select_roots(&scan, &session, None), vec![(1, 1000)]);
 
         let members = traverse(&forest, (1, 1000), &BTreeMap::new(), &BTreeSet::new())
