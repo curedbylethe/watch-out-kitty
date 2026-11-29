@@ -833,8 +833,12 @@ impl Detector for IdleAbandonmentDetector {
             }
 
             // The first CPU sample is a warm-up; one incomplete tick is allowed.
-            let mut confidence = if coverage.valid_cpu_ticks
-                == coverage.ticks.len().saturating_sub(1)
+            let mut confidence = if (coverage.valid_cpu_ticks == coverage.ticks.len()
+                || (coverage.valid_cpu_ticks == coverage.ticks.len().saturating_sub(1)
+                    && coverage
+                        .ticks
+                        .first()
+                        .is_some_and(|tick| tick.summed_cpu_percent.is_none())))
                 && low_activity
                 && !unresolved
             {
@@ -2800,6 +2804,49 @@ mod tests {
             s: &BTreeMap<(u32, u64), SessionEvidence>,
         ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
             evaluate_at(h, rows, s, now_ms())
+        }
+
+        #[test]
+        fn confidence_uses_cpu_coverage_after_history_wraps() {
+            let rows = samples(CHANGE_AT)
+                .into_iter()
+                .map(|(id, before, after, first, _)| {
+                    (
+                        id,
+                        before,
+                        after,
+                        first,
+                        if id == OLD_PARENT { CHANGE_AT - 1 } else { 64 },
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut ticks = (0..65)
+                .map(|i| {
+                    (
+                        SHIFT_MS + i * 5_000,
+                        memories()
+                            .iter()
+                            .map(|&bytes| (0.1, bytes))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let now = ticks.last().unwrap().0;
+            let (findings, _) = evaluate_at(
+                &history(&rows, &ticks, CHANGE_AT),
+                &provenance_rows(),
+                &sessions(),
+                now,
+            );
+            assert_eq!(findings[0].confidence, Confidence::High);
+            ticks[32].1[2].0 = f32::NAN;
+            let (findings, _) = evaluate_at(
+                &history(&rows, &ticks, CHANGE_AT),
+                &provenance_rows(),
+                &sessions(),
+                now,
+            );
+            assert_eq!(findings[0].confidence, Confidence::Medium);
         }
 
         #[test]
