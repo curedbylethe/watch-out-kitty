@@ -194,8 +194,9 @@ pub fn render_inspect(
         let mut lines = vec![
             format!("  Root age: {} s", abandonment.age_secs),
             format!(
-                "  Tree: {} members, summed RSS {} (plain sum)",
+                "  Tree: {} member{}, summed RSS {} (plain sum)",
                 abandonment.member_count,
+                plural(abandonment.member_count),
                 format_bytes(abandonment.subtree_rss_bytes),
             ),
             format!(
@@ -1071,7 +1072,7 @@ mod tests {
                     AbandonmentSignal::LingeringDescendants,
                 ],
                 contradictory: vec![AbandonmentSignal::AncestryUnresolved],
-                member_count: 3,
+                member_count: 1,
                 subtree_rss_bytes: 90 * 1024 * 1024,
                 age_secs: 3600,
                 observed_ticks: 6,
@@ -1088,7 +1089,7 @@ mod tests {
         .unwrap();
         for line in [
             "  Root age: 3600 s",
-            "  Tree: 3 members, summed RSS 90.0 MiB (plain sum)",
+            "  Tree: 1 member, summed RSS 90.0 MiB (plain sum)",
             "  observed ticks: 6 over 180.0s",
             "  observed: parent identity changed, previous parent identity vanished, prolonged low activity",
             "  inferred: root older than retained history, no controlling terminal this tick, descendants still present",
