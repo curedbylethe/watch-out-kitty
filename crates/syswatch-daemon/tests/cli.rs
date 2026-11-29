@@ -20,7 +20,10 @@ use syswatch_core::{
     EvaluationRecord, FindingEvidence, FindingId, FindingKind, ProcessSnapshot,
     SuggestionsSnapshot, UnixSignalSender,
     collector::timestamp_ms,
-    protocol::{ErrorCode, ProtocolError, Request, RequestCommand, Response},
+    protocol::{
+        ErrorCode, PROTOCOL_VERSION, ProtocolError, Request, RequestCommand, Response, encode_line,
+    },
+    provenance::{ParentContext, ProcessProvenance},
 };
 use syswatch_daemon::{
     action,
@@ -630,6 +633,227 @@ fn explain_and_dismiss_work_against_a_live_daemon() {
         "{stderr}"
     );
     assert_eq!(requests.load(Ordering::Relaxed), before_close);
+
+    server.shutdown().unwrap();
+}
+
+/// The seeded scan mirrors a sampler tick after overlap suppression: the tree
+/// root replaces its member's memory finding, and an unrelated memory finding
+/// stays visible.
+#[test]
+fn tree_findings_are_served_once_and_dismissible_against_a_live_daemon() {
+    let dir = TempDir::new();
+    let now_ms = timestamp_ms();
+    let root = FindingId {
+        pid: 42,
+        start_time_secs: 100,
+        kind: FindingKind::MemoryTree,
+    };
+    let member = FindingId {
+        pid: 43,
+        start_time_secs: 100,
+        kind: FindingKind::Memory,
+    };
+    let outside = FindingId {
+        pid: 44,
+        start_time_secs: 100,
+        kind: FindingKind::Memory,
+    };
+    let finding = |id: FindingId| AdvisoryFinding {
+        id,
+        confidence: Confidence::High,
+        observed_at_ms: now_ms,
+        explanation: format!("finding {}", id.reference()),
+        evidence: FindingEvidence {
+            sample_count: 12,
+            span_ms: 300_000,
+            cpu: None,
+            memory: None,
+            detachment: None,
+            tree: None,
+        },
+    };
+    let provenance = |pid: u32, parent: ParentContext| ProcessProvenance {
+        pid,
+        start_time_secs: 100,
+        executable: None,
+        program: None,
+        owner_uid: None,
+        parent,
+    };
+    let scan_provenance = std::collections::BTreeMap::from([
+        ((42, 100), provenance(42, ParentContext::NoParent)),
+        (
+            (43, 100),
+            provenance(
+                43,
+                ParentContext::Resolved {
+                    pid: 42,
+                    start_time_secs: 100,
+                },
+            ),
+        ),
+        ((44, 100), provenance(44, ParentContext::NoParent)),
+    ]);
+    let mut findings = vec![finding(root), finding(member), finding(outside)];
+    let _ = syswatch_core::tree::suppress_overlaps(&mut findings, &scan_provenance);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| finding.id)
+            .collect::<Vec<_>>(),
+        vec![root, outside]
+    );
+    let scan = ProcessScan {
+        processes: [42, 43, 44]
+            .into_iter()
+            .map(|pid| ProcessSnapshot {
+                pid,
+                parent_pid: (pid == 43).then_some(42),
+                name: "worker".to_owned(),
+                cpu_usage_percent: 0.0,
+                memory_bytes: 1,
+                start_time_secs: 100,
+            })
+            .collect(),
+        observed_at_ms: now_ms,
+        suggestions: Some(SuggestionsSnapshot {
+            evaluated_at_ms: now_ms,
+            processes_updated_at_ms: now_ms,
+            findings,
+        }),
+        provenance: scan_provenance,
+        session_evidence: std::collections::BTreeMap::new(),
+        monitor: Some((999_999, 999_999)),
+        evaluations: [root, member, outside]
+            .into_iter()
+            .map(|id| EvaluationRecord {
+                identity: id.identity(),
+                kind: id.kind,
+                observed_at_ms: Some(now_ms),
+                outcome: EvaluationOutcome::Reported {
+                    confidence: Confidence::High,
+                },
+            })
+            .collect(),
+        report: std::collections::BTreeMap::new(),
+    };
+    let latest = Arc::new(Mutex::new(LatestSnapshot::default()));
+    latest.lock().unwrap().set_processes(scan);
+    let cache = Arc::clone(&latest);
+    let commands = Arc::clone(&latest);
+    let socket: PathBuf = socket_path(&dir);
+    let server: ServerHandle = start(
+        socket.clone(),
+        move || cache.lock().unwrap().cached(),
+        move |request: &Request| match request.command {
+            RequestCommand::Dismiss => {
+                let id = request.finding.expect("dismiss requires a finding");
+                let mut cached = commands.lock().unwrap();
+                if !cached.served(&id) {
+                    return Response::error(ProtocolError {
+                        code: ErrorCode::NotFound,
+                        message: format!("finding {} is not served", id.reference()),
+                    });
+                }
+                cached.dismiss(id);
+                Response::dismiss_result(id)
+            }
+            RequestCommand::Explain => {
+                let pid = request.pid.expect("explain requires a pid");
+                commands
+                    .lock()
+                    .unwrap()
+                    .explanation(pid, request.start_time_secs)
+                    .map_or_else(
+                        || {
+                            Response::error(ProtocolError {
+                                code: ErrorCode::Unavailable,
+                                message: "no process tick has completed".to_owned(),
+                            })
+                        },
+                        Response::explain,
+                    )
+            }
+            RequestCommand::Suggestions => {
+                Response::suggestions(commands.lock().unwrap().cached().suggestions.as_ref())
+            }
+            RequestCommand::Status
+            | RequestCommand::Processes
+            | RequestCommand::ClosePreview
+            | RequestCommand::CloseConfirm => Response::error(ProtocolError {
+                code: ErrorCode::UnsupportedCommand,
+                message: "not a command for this handler".to_owned(),
+            }),
+        },
+    )
+    .expect("start seeded daemon server");
+
+    let suggestions =
+        request(&socket, &request_line(RequestCommand::Suggestions)).expect("suggestions request");
+    assert_eq!(
+        suggestions.matches("\"kind\":\"tree\"").count(),
+        1,
+        "{suggestions}"
+    );
+    assert_eq!(
+        suggestions.matches("\"pid\":44").count(),
+        1,
+        "{suggestions}"
+    );
+    assert!(!suggestions.contains("\"pid\":43"), "{suggestions}");
+
+    let explain = format!(
+        "{}\n",
+        encode_line(&Request {
+            version: PROTOCOL_VERSION,
+            command: RequestCommand::Explain,
+            finding: None,
+            pid: Some(root.pid),
+            start_time_secs: None,
+        })
+        .unwrap()
+    );
+    let explained = request(&socket, &explain).expect("explain request");
+    assert!(
+        explained.contains(
+            "\"evaluations\":[{\"kind\":\"tree\",\"outcome\":{\"reported\":{\"confidence\":\"high\"}}}]"
+        ),
+        "{explained}"
+    );
+    assert!(
+        explained.contains(&format!(
+            "\"dispositions\":[{{\"kind\":\"served\",\"reference\":\"{}\"}}]",
+            root.reference()
+        )),
+        "{explained}"
+    );
+
+    let dismiss = format!(
+        "{}\n",
+        encode_line(&Request {
+            version: PROTOCOL_VERSION,
+            command: RequestCommand::Dismiss,
+            finding: Some(root),
+            pid: None,
+            start_time_secs: None,
+        })
+        .unwrap()
+    );
+    let dismissed = request(&socket, &dismiss).expect("dismiss request");
+    assert!(
+        dismissed.contains("\"kind\":\"dismiss_result\""),
+        "{dismissed}"
+    );
+
+    let suggestions = request(&socket, &request_line(RequestCommand::Suggestions))
+        .expect("suggestions request after dismissal");
+    assert!(!suggestions.contains("\"kind\":\"tree\""), "{suggestions}");
+    assert_eq!(
+        suggestions.matches("\"pid\":44").count(),
+        1,
+        "{suggestions}"
+    );
 
     server.shutdown().unwrap();
 }

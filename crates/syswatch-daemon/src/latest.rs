@@ -12,7 +12,10 @@ use syswatch_core::{
     ProcessSnapshot, SuggestionsSnapshot, SystemSnapshot, UpdateNotice, findings,
 };
 
-use crate::{dismissal::DismissedFindings, sampler::ProcessScan};
+use crate::{
+    dismissal::DismissedFindings,
+    sampler::{DETECTOR_COUNT, ProcessScan},
+};
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Cached {
@@ -48,7 +51,7 @@ impl LatestSnapshot {
     }
     pub fn set_processes(&mut self, mut processes: ProcessScan) {
         // Bound the stored records once, in place: one record per process per
-        // detector, and two detectors today. Sort by identity first: the
+        // detector, for DETECTOR_COUNT detectors. Sort by identity first: the
         // sampler appends detector-major, so a plain prefix of the cap would
         // keep the first detector only for later identities. An identity past
         // the bound explains as not evaluated.
@@ -57,7 +60,7 @@ impl LatestSnapshot {
             .sort_by_key(|record| (record.identity, record.kind));
         processes
             .evaluations
-            .truncate(HistoryLimits::default().max_processes * 2);
+            .truncate(HistoryLimits::default().max_processes * DETECTOR_COUNT);
         self.refresh_dismissal();
         self.dismissed
             .retain_observed(processes.processes.iter().map(|process| process.identity()));
@@ -272,7 +275,7 @@ fn is_dismissed(dismissed: Option<Version>, notice: &UpdateNotice) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Cached, LatestSnapshot};
-    use crate::sampler::ProcessScan;
+    use crate::sampler::{DETECTOR_COUNT, ProcessScan};
     use syswatch_core::advisory::{
         AttachmentEvidence, AttachmentGap, AttachmentVerdict, ReportAssessment, ReportReason,
         ReportState,
@@ -482,12 +485,16 @@ mod tests {
             outcome: EvaluationOutcome::Rejected(syswatch_core::RejectionReason::NoHistoryRow),
         };
         // Detector-major order, as the sampler produces it: every memory record
-        // is appended before the first detached record. A plain prefix of the
-        // cap would keep memory records only for the later identities.
+        // is appended before the detached and tree records. A plain prefix of
+        // the cap would keep memory records only for the later identities.
         let mut records: Vec<EvaluationRecord> =
             (0..=limit as u32).map(|pid| rejected((pid, 1))).collect();
         records.extend((0..=limit as u32).map(|pid| EvaluationRecord {
             kind: FindingKind::Detached,
+            ..rejected((pid, 1))
+        }));
+        records.extend((0..=limit as u32).map(|pid| EvaluationRecord {
+            kind: FindingKind::MemoryTree,
             ..rejected((pid, 1))
         }));
         let mut latest = LatestSnapshot::default();
@@ -497,9 +504,12 @@ mod tests {
             records,
         ));
         let stored = &latest.processes.as_ref().unwrap().evaluations;
-        assert_eq!(stored.len(), limit * 2);
+        assert_eq!(stored.len(), limit * DETECTOR_COUNT);
         assert!(stored.iter().any(|record| {
             record.identity == ((limit - 1) as u32, 1) && record.kind == FindingKind::Detached
+        }));
+        assert!(stored.iter().any(|record| {
+            record.identity == ((limit - 1) as u32, 1) && record.kind == FindingKind::MemoryTree
         }));
         assert!(
             !stored

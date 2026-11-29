@@ -5,9 +5,12 @@ use syswatch_core::provenance::ProcessProvenance;
 use syswatch_core::session::SessionEvidence;
 use syswatch_core::{
     AggregateSnapshot, Collector, DetachedContextDetector, Detector, DetectorConfig,
-    EvaluationView, IdleMemoryDetector, ProcessHistory, ProcessSnapshot, SuggestionsSnapshot,
-    eligibility::monitor_identity, findings,
+    EvaluationView, IdleMemoryDetector, IdleProcessTreeDetector, ProcessHistory, ProcessSnapshot,
+    SuggestionsSnapshot, eligibility::monitor_identity, findings,
 };
+
+/// Number of detectors in the sampling array; also bounds the explain cache.
+pub(crate) const DETECTOR_COUNT: usize = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessScan {
@@ -107,7 +110,11 @@ impl Sampler for LiveSampler {
                 monitor,
                 now_ms: observed_at_ms,
             };
-            let detectors: [&dyn Detector; 2] = [&IdleMemoryDetector, &DetachedContextDetector];
+            let detectors: [&dyn Detector; DETECTOR_COUNT] = [
+                &IdleMemoryDetector,
+                &DetachedContextDetector,
+                &IdleProcessTreeDetector,
+            ];
             let mut findings = Vec::new();
             for detector in detectors {
                 let (mut found, mut records) = detector.evaluate(&view, &self.detector_config);
@@ -115,6 +122,7 @@ impl Sampler for LiveSampler {
                 evaluations.append(&mut records);
             }
             findings::sort(&mut findings);
+            let _ = syswatch_core::tree::suppress_overlaps(&mut findings, &provenance);
             suggestions = Some(SuggestionsSnapshot {
                 evaluated_at_ms: observed_at_ms,
                 processes_updated_at_ms: observed_at_ms,
@@ -215,6 +223,11 @@ mod tests {
             scan.evaluations
                 .iter()
                 .any(|record| record.kind == FindingKind::Detached)
+        );
+        assert!(
+            scan.evaluations
+                .iter()
+                .any(|record| record.kind == FindingKind::MemoryTree)
         );
         assert_eq!(scan.report.len(), scan.processes.len());
     }
