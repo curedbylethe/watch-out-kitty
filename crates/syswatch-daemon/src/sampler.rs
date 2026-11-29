@@ -230,6 +230,11 @@ mod tests {
                 .iter()
                 .any(|record| record.kind == FindingKind::MemoryTree)
         );
+        assert!(
+            scan.evaluations
+                .iter()
+                .any(|record| record.kind == FindingKind::Abandoned)
+        );
         assert_eq!(scan.report.len(), scan.processes.len());
     }
 }

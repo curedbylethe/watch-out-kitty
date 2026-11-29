@@ -3140,10 +3140,8 @@ mod tests {
         fn pid_reuse_does_not_inherit_a_parent_transition() {
             let mut samples = samples(CHANGE_AT);
             samples.push(((50, 6), None, None, CHANGE_AT, 6));
-            for sample in &mut samples[1..=2] {
-                sample.1 = Some(50);
-                sample.2 = Some(50);
-            }
+            samples[1].1 = Some(50);
+            samples[1].2 = Some(50);
             let memories = [
                 CHILD_BYTES,
                 HOST_BYTES,
@@ -3152,7 +3150,9 @@ mod tests {
                 CHILD_BYTES,
             ];
             let h = history(&samples, &shifted(idle_ticks(&memories)), CHANGE_AT);
-            let rows = provenance_rows();
+            let mut rows = provenance_rows();
+            rows.get_mut(&HOST).unwrap().parent = parent_of((50, 6));
+            rows.insert((50, 6), row(50, 6, 0, parent_of(LAUNCHD), "parent"));
             let (findings, records) = evaluate(&h, &rows, &sessions());
 
             assert!(findings.is_empty(), "{findings:?}");
@@ -3255,15 +3255,20 @@ mod tests {
             let samples = [
                 (OLD_PARENT, None, None, 0, CHANGE_AT - 1),
                 (HOST, Some(50), Some(1), 0, 6),
-                ((101, 11), Some(100), Some(100), 0, 6),
+                ((101, 11), Some(50), Some(103), 0, 6),
                 ((102, 12), Some(101), Some(101), 0, 6),
             ];
             let memories = [CHILD_BYTES, HOST_BYTES, CHILD_BYTES, CHILD_BYTES];
             let h = history(&samples, &shifted(idle_ticks(&memories)), CHANGE_AT);
+            assert_eq!(
+                h.get((101, 11)).unwrap().parent_transition(),
+                (Some(50), Some(TIMES[CHANGE_AT] + SHIFT_MS))
+            );
             let rows = scan(vec![
                 row(1, 1, 0, ParentContext::NoParent, "launchd"),
                 row(100, 10, 501, parent_of(LAUNCHD), "claude"),
-                row(101, 11, 501, parent_of(HOST), "worker"),
+                row(103, 13, 0, parent_of(HOST), "system"),
+                row(101, 11, 501, parent_of((103, 13)), "worker"),
                 row(102, 12, 501, parent_of((101, 11)), "worker"),
             ]);
             let s = session(vec![
@@ -3271,6 +3276,9 @@ mod tests {
                 no_terminal(HOST),
                 no_terminal((101, 11)),
             ]);
+            let mut without_outer = rows.clone();
+            without_outer.remove(&HOST);
+            assert!(tree::select_roots(&without_outer, &s, None).contains(&(101, 11)));
             let (findings, records) = evaluate(&h, &rows, &s);
 
             assert_eq!(findings.len(), 1, "{findings:?}");
