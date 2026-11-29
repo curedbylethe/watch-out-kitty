@@ -416,7 +416,7 @@ fn explanation_is_served_for_a_reported_detached_finding() {
         "{reply}"
     );
     assert!(
-        reply.contains("\"disposition\":{\"kind\":\"served\""),
+        reply.contains("\"dispositions\":[{\"kind\":\"served\""),
         "{reply}"
     );
     assert!(reply.contains(&finding.id.reference()), "{reply}");
@@ -443,10 +443,7 @@ fn explanation_is_served_for_an_unobserved_pid_without_finding_data() {
         "{reply}"
     );
     assert!(reply.contains("\"evaluations\":[]"), "{reply}");
-    assert!(
-        reply.contains("\"disposition\":{\"kind\":\"not_reported\"}"),
-        "{reply}"
-    );
+    assert!(reply.contains("\"dispositions\":[]"), "{reply}");
     assert!(!reply.contains("\"detachment\""), "{reply}");
     assert!(!reply.contains("\"kind\":\"served\""), "{reply}");
     server.shutdown().unwrap();
