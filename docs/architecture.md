@@ -43,7 +43,8 @@ for thresholds and evidence fields.
 It reads parent identity transitions from bounded process history and the current
 parent identity from one scan's provenance. A candidate is a reportable root with
 no active terminal, a long-lived start time, and retained ticks spanning enough
-time. It needs a lifecycle signal: a resolved parent identity change or the loss
+time. It evaluates the current tree members across retained ticks without
+recomputing membership for each tick. It needs a lifecycle signal: a resolved parent identity change or the loss
 of the previous parent identity. A second observed signal must corroborate it:
 sustained low CPU across the retained ticks. Signals inferred from one tick,
 such as age, detached context or lingering descendants, cannot form that pair.
