@@ -233,9 +233,9 @@ pub struct OverlapDecision {
 /// Drops nested tree findings, trees covered by an abandonment finding, and
 /// individual findings covered by a reported tree.
 ///
-/// Reported roots are the `MemoryTree` identities present on entry. Ancestry is
-/// walked over validated edges without a depth cap, so a deep member cannot sit
-/// beside its enclosing tree; every other kind passes through unchanged.
+/// `Abandoned` roots suppress nested abandonment and covered `MemoryTree` roots.
+/// Surviving `MemoryTree` roots suppress nested trees and individual memory findings.
+/// Ancestry uses validated edges without a depth cap.
 pub fn suppress_overlaps(
     findings: &mut Vec<AdvisoryFinding>,
     provenance: &BTreeMap<(u32, u64), ProcessProvenance>,
