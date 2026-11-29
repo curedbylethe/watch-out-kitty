@@ -190,24 +190,49 @@ pub fn render_inspect(
             evidence.span_ms as f64 / 1000.0,
         )
     };
-    let cpu = match &evidence.cpu {
-        None => "  CPU: not measured".to_owned(),
-        Some(cpu) => format!(
+    let tree = evidence.tree.as_ref().map(|tree| {
+        format!(
+            "  Tree: {} members, {} root children",
+            tree.member_count, tree.root_children,
+        )
+    });
+    let cpu = match (&evidence.cpu, &evidence.tree) {
+        (None, _) => "  CPU: not measured".to_owned(),
+        (Some(cpu), None) => format!(
             "  CPU: mean {}, max {}, {} valid sample{}",
             format_cpu_percent(cpu.mean_percent),
             format_cpu_percent(cpu.max_percent),
             cpu.valid_samples,
             plural(cpu.valid_samples),
         ),
+        (Some(cpu), Some(_)) => format!(
+            "  CPU: summed mean {}, summed max {}, {} valid sample{}",
+            format_cpu_percent(cpu.mean_percent),
+            format_cpu_percent(cpu.max_percent),
+            cpu.valid_samples,
+            plural(cpu.valid_samples),
+        ),
     };
-    let memory = match &evidence.memory {
-        None => "  Memory: not measured".to_owned(),
-        Some(memory) => format!(
+    let memory = match (&evidence.memory, &evidence.tree) {
+        (None, _) => "  Memory: not measured".to_owned(),
+        (Some(memory), None) => format!(
             "  Memory: latest {}, max {}",
             format_bytes(memory.latest_bytes),
             format_bytes(memory.max_bytes),
         ),
+        // The wire carries only summed tree memory; it reports no member breakdown.
+        (Some(memory), Some(_)) => format!(
+            "  Memory: summed latest {}, summed max {}",
+            format_bytes(memory.latest_bytes),
+            format_bytes(memory.max_bytes),
+        ),
     };
+    let mut evidence_lines = Vec::new();
+    if let Some(tree) = tree {
+        evidence_lines.push(tree);
+    }
+    evidence_lines.extend([samples, cpu, memory]);
+    let evidence_lines = evidence_lines.join("\n");
     let explanation = report::sanitize_line(&finding.explanation, 160);
     let explanation = if explanation.is_empty() {
         "  (none)".to_owned()
@@ -215,7 +240,7 @@ pub fn render_inspect(
         format!("  {explanation}")
     };
     Ok(format!(
-        "Finding: {}\nKind: {}\nConfidence: {}\nObserved: {} ago ({})\n\nEvidence:\n{samples}\n{cpu}\n{memory}\n\nExplanation:\n{explanation}\n\nReview suggestion only, not proof of abandonment or permission to terminate.",
+        "Finding: {}\nKind: {}\nConfidence: {}\nObserved: {} ago ({})\n\nEvidence:\n{evidence_lines}\n\nExplanation:\n{explanation}\n\nReview suggestion only, not proof of abandonment or permission to terminate.",
         reference.reference(),
         reference.kind,
         finding.confidence,
@@ -550,7 +575,7 @@ mod tests {
         evaluation::{EvaluationOutcome, RejectionReason},
         findings::{
             AdvisoryFinding, Confidence, CpuActivity, FindingEvidence, FindingId, FindingKind,
-            MemoryActivity,
+            MemoryActivity, TreeEvidence,
         },
         preflight::{PreflightAssessment, PreflightConclusion, PreflightReason, RequestedAction},
         protocol::{ErrorCode, PROTOCOL_VERSION, ProtocolError, Response},
@@ -899,6 +924,45 @@ mod tests {
             ]
             .join("\n")
         );
+    }
+
+    #[test]
+    fn inspect_renders_tree_evidence_and_coverage() {
+        let mut found = inspect_finding(
+            42,
+            1_700_000_000,
+            FindingKind::MemoryTree,
+            "tree of 3 members held 90 MiB of summed memory while idle; review this tree",
+        );
+        found.evidence = FindingEvidence {
+            sample_count: 6,
+            span_ms: 180_000,
+            cpu: Some(CpuActivity {
+                max_percent: 0.4,
+                mean_percent: 0.2,
+                valid_samples: 6,
+            }),
+            memory: Some(MemoryActivity {
+                latest_bytes: 90 * 1024 * 1024,
+                max_bytes: 96 * 1024 * 1024,
+            }),
+            detachment: None,
+            tree: Some(TreeEvidence {
+                member_count: 3,
+                root_children: 2,
+            }),
+        };
+        let rendered = render_inspect(
+            &suggestions(vec![found]),
+            reference(42, 1_700_000_000, FindingKind::MemoryTree),
+            NOW,
+        )
+        .unwrap();
+        assert!(rendered.starts_with("Finding: 42-1700000000-tree\nKind: tree\n"));
+        assert!(rendered.contains("  Tree: 3 members, 2 root children\n"));
+        assert!(rendered.contains("  samples: 6 samples over 180.0s\n"));
+        assert!(rendered.contains("  CPU: summed mean 0.2%, summed max 0.4%, 6 valid samples\n"));
+        assert!(rendered.contains("  Memory: summed latest 90.0 MiB, summed max 96.0 MiB\n"));
     }
 
     #[test]

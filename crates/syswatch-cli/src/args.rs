@@ -390,10 +390,11 @@ fn parse_reference(value: &str) -> Result<FindingId, String> {
     let kind = match *kind {
         "cpu" => FindingKind::Cpu,
         "memory" => FindingKind::Memory,
+        "tree" => FindingKind::MemoryTree,
         "detached" => FindingKind::Detached,
         _ => {
             return Err(
-                "invalid finding reference: kind must be cpu, memory or detached".to_owned(),
+                "invalid finding reference: kind must be cpu, memory, tree or detached".to_owned(),
             );
         }
     };
@@ -922,7 +923,12 @@ mod tests {
 
     #[test]
     fn dismiss_accepts_every_reference_and_rejects_a_bare_pid() {
-        for kind in [FindingKind::Cpu, FindingKind::Memory, FindingKind::Detached] {
+        for kind in [
+            FindingKind::Cpu,
+            FindingKind::Memory,
+            FindingKind::MemoryTree,
+            FindingKind::Detached,
+        ] {
             let id = FindingId {
                 pid: 42,
                 start_time_secs: 1,
@@ -1102,7 +1108,12 @@ mod tests {
 
     #[test]
     fn inspect_accepts_every_printed_reference() {
-        for kind in [FindingKind::Cpu, FindingKind::Memory, FindingKind::Detached] {
+        for kind in [
+            FindingKind::Cpu,
+            FindingKind::Memory,
+            FindingKind::MemoryTree,
+            FindingKind::Detached,
+        ] {
             let id = FindingId {
                 pid: 42,
                 start_time_secs: 1_700_000_000,
@@ -1160,11 +1171,11 @@ mod tests {
             ),
             (
                 "42-5-disk",
-                "invalid finding reference: kind must be cpu, memory or detached",
+                "invalid finding reference: kind must be cpu, memory, tree or detached",
             ),
             (
                 "42-5-Memory",
-                "invalid finding reference: kind must be cpu, memory or detached",
+                "invalid finding reference: kind must be cpu, memory, tree or detached",
             ),
         ];
         for (value, message) in cases {
