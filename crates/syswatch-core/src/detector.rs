@@ -713,10 +713,10 @@ impl Detector for IdleAbandonmentDetector {
             }
             let active = report.attachment.verdict == AttachmentVerdict::Interactive
                 || report.attachment.terminal == TerminalEvidence::Present
-                || members.identities.iter().any(|member| {
-                    view.session
-                        .get(member)
-                        .is_some_and(|evidence| evidence.terminal() == TerminalEvidence::Present)
+                || view.session.iter().any(|(member, evidence)| {
+                    evidence.terminal() == TerminalEvidence::Present
+                        && (*member == identity
+                            || tree::full_ancestry(view.provenance, *member).contains(&identity))
                 });
             if active {
                 records.push(reject(RejectionReason::ActiveContext, Some(newest_ms)));
@@ -2815,6 +2815,23 @@ mod tests {
             s: &BTreeMap<(u32, u64), SessionEvidence>,
         ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
             evaluate_at(h, rows, s, now_ms())
+        }
+
+        #[test]
+        fn interactive_descendant_rejects_tree() {
+            let h = history(
+                &samples(CHANGE_AT),
+                &shifted(idle_ticks(&memories())),
+                CHANGE_AT,
+            );
+            let mut s = sessions();
+            s.get_mut(&(101, 11)).unwrap().tty = Some(3);
+            let (findings, records) = evaluate(&h, &provenance_rows(), &s);
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::ActiveContext)
+            );
         }
 
         #[test]
