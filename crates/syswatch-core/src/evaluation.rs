@@ -65,6 +65,14 @@ pub enum RejectionReason {
     DetachedSpanTooShort,
     /// No corroborating signal accompanied the detached run.
     NoDetachedCorroborator,
+    /// Identity is not a validated root of this scan's forest.
+    NotARoot,
+    /// Subtree has fewer members than the configured minimum.
+    TreeTooSmall,
+    /// Stable tree observations span less than the configured minimum.
+    TreeSpanTooShort,
+    /// Too few stable tree ticks have a complete summed CPU sample.
+    TreeCpuIncomplete,
     /// Report eligibility suppressed the identity for the named reasons.
     NotReportable(Vec<ReportReason>),
 }
