@@ -37,8 +37,8 @@ pub use detector::{
     DEFAULT_MIN_CORROBORATING_ANCESTRY_HOPS, DEFAULT_MIN_DETACHED_SCANS,
     DEFAULT_MIN_DETACHED_SPAN_MS, DEFAULT_MIN_TREE_MEMBERS, DEFAULT_MIN_TREE_MEMORY_BYTES,
     DEFAULT_MIN_TREE_SPAN_MS, DEFAULT_MIN_TREE_VALID_OBSERVATIONS, DEFAULT_SCAN_INTERVAL_MS,
-    DetachedContextDetector, DetectorConfig, IdleMemoryCandidate, IdleMemoryDetector,
-    IdleProcessTreeDetector,
+    DetachedContextDetector, DetectorConfig, IdleAbandonmentDetector, IdleMemoryCandidate,
+    IdleMemoryDetector, IdleProcessTreeDetector,
 };
 pub use eligibility::{
     Ancestry, AncestryOutcome, EligibilityAssessment, EligibilityReason, EligibilityState,

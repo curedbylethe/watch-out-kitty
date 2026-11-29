@@ -12,10 +12,13 @@ use crate::evaluation::{
     Detector, EvaluationOutcome, EvaluationRecord, EvaluationView, RejectionReason,
 };
 use crate::findings::{
-    self, AdvisoryFinding, Confidence, CpuActivity, DetachmentCorroborator, DetachmentEvidence,
-    FindingEvidence, FindingId, FindingKind, MemoryActivity, TreeEvidence,
+    self, AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, CpuActivity,
+    DetachmentCorroborator, DetachmentEvidence, FindingEvidence, FindingId, FindingKind,
+    MemoryActivity, TreeEvidence,
 };
 use crate::history::{ProcessHistory, ProcessRecord};
+use crate::provenance::ParentContext;
+use crate::session::TerminalEvidence;
 use crate::tree;
 
 /// Default minimum memory, in bytes (256 MiB).
@@ -44,6 +47,14 @@ pub const DEFAULT_MIN_TREE_MEMBERS: u32 = 3;
 pub const DEFAULT_MIN_TREE_VALID_OBSERVATIONS: usize = 6;
 /// Default minimum span of tree observations, in milliseconds.
 pub const DEFAULT_MIN_TREE_SPAN_MS: u64 = 120_000;
+/// Default minimum wall-clock age for an abandonment candidate, in seconds.
+pub const DEFAULT_MIN_ABANDONMENT_AGE_SECS: u64 = 3_600;
+/// Default minimum retained ticks for an abandonment candidate.
+pub const DEFAULT_MIN_ABANDONMENT_TICKS: usize = 3;
+/// Default minimum retained span for an abandonment candidate, in milliseconds.
+pub const DEFAULT_MIN_ABANDONMENT_SPAN_MS: u64 = 120_000;
+/// Default minimum observed signals for an abandonment candidate.
+pub const DEFAULT_MIN_ABANDONMENT_SIGNALS: usize = 2;
 
 /// Thresholds for history-only candidate evaluation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -74,6 +85,14 @@ pub struct DetectorConfig {
     pub min_tree_valid_observations: usize,
     /// Minimum span of tree observations in milliseconds.
     pub min_tree_span_ms: u64,
+    /// Minimum wall-clock age from the root's start time, in seconds.
+    pub min_abandonment_age_secs: u64,
+    /// Minimum retained ticks contributing to an abandonment candidate.
+    pub min_abandonment_ticks: usize,
+    /// Minimum retained span of an abandonment candidate, in milliseconds.
+    pub min_abandonment_span_ms: u64,
+    /// Minimum observed signals corroborating an abandonment candidate.
+    pub min_abandonment_signals: usize,
 }
 impl Default for DetectorConfig {
     fn default() -> Self {
@@ -91,6 +110,10 @@ impl Default for DetectorConfig {
             min_tree_members: DEFAULT_MIN_TREE_MEMBERS,
             min_tree_valid_observations: DEFAULT_MIN_TREE_VALID_OBSERVATIONS,
             min_tree_span_ms: DEFAULT_MIN_TREE_SPAN_MS,
+            min_abandonment_age_secs: DEFAULT_MIN_ABANDONMENT_AGE_SECS,
+            min_abandonment_ticks: DEFAULT_MIN_ABANDONMENT_TICKS,
+            min_abandonment_span_ms: DEFAULT_MIN_ABANDONMENT_SPAN_MS,
+            min_abandonment_signals: DEFAULT_MIN_ABANDONMENT_SIGNALS,
         }
     }
 }
@@ -538,6 +561,354 @@ impl Detector for IdleProcessTreeDetector {
                     }),
                     abandonment: None,
                 },
+            });
+            records.push(EvaluationRecord {
+                identity,
+                kind: self.kind(),
+                observed_at_ms: Some(coverage.latest_ms),
+                outcome: EvaluationOutcome::Reported { confidence },
+            });
+        }
+
+        findings::sort(&mut findings);
+        records.sort_by_key(|record| (record.identity, record.kind));
+        (findings, records)
+    }
+}
+
+/// The parent identity in use just before a recorded parent change.
+///
+/// A reused PID is a different identity, so only the newest history record
+/// that started at or before the change can be the parent whose loss is claimed.
+fn previous_parent(
+    history: &ProcessHistory,
+    pid: u32,
+    changed_at_ms: u64,
+) -> Option<&ProcessRecord> {
+    history
+        .iter()
+        .filter(|record| record.pid == pid && record.first_seen_ms < changed_at_ms)
+        .max_by_key(|record| record.first_seen_ms)
+}
+
+/// Finite CPU sample for one member at one aligned tick.
+fn cpu_at(view: &EvaluationView<'_>, identity: (u32, u64), at_ms: u64) -> Option<f32> {
+    view.history
+        .get(identity)?
+        .observations()
+        .iter()
+        .find(|observation| observation.timestamp_ms == at_ms)?
+        .cpu_usage_percent
+        .filter(|cpu| cpu.is_finite())
+}
+
+/// The corroborated long-lived tree advisory detector.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IdleAbandonmentDetector;
+
+impl Detector for IdleAbandonmentDetector {
+    fn kind(&self) -> FindingKind {
+        FindingKind::Abandoned
+    }
+
+    fn evaluate(
+        &self,
+        view: &EvaluationView<'_>,
+        config: &DetectorConfig,
+    ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+        let roots: BTreeSet<_> = tree::select_roots(view.provenance, view.session, view.monitor)
+            .into_iter()
+            .collect();
+        let forest = tree::build_forest(view.provenance, view.session, view.monitor);
+        let identities: BTreeSet<_> = view
+            .history
+            .iter()
+            .map(ProcessRecord::identity)
+            .chain(view.provenance.keys().copied())
+            .collect();
+        let mut findings = Vec::new();
+        let mut records = Vec::with_capacity(identities.len());
+
+        for identity in identities {
+            let Some(record) = view.history.get(identity) else {
+                records.push(EvaluationRecord {
+                    identity,
+                    kind: self.kind(),
+                    observed_at_ms: None,
+                    outcome: EvaluationOutcome::Rejected(RejectionReason::NoHistoryRow),
+                });
+                continue;
+            };
+            let observed_at_ms = record
+                .observations()
+                .iter()
+                .filter(|observation| observation.timestamp_ms <= view.now_ms)
+                .map(|observation| observation.timestamp_ms)
+                .max();
+            let reject = |reason: RejectionReason, at: Option<u64>| EvaluationRecord {
+                identity,
+                kind: self.kind(),
+                observed_at_ms: at,
+                outcome: EvaluationOutcome::Rejected(reason),
+            };
+
+            if record.disappeared_at_ms.is_some() {
+                records.push(reject(RejectionReason::Disappeared, observed_at_ms));
+                continue;
+            }
+            if record.start_time_secs == 0 {
+                records.push(reject(
+                    RejectionReason::UnverifiableIdentity,
+                    observed_at_ms,
+                ));
+                continue;
+            }
+            if view.now_ms.saturating_sub(record.last_seen_ms) > config.max_staleness_ms {
+                records.push(reject(RejectionReason::StaleObservation, observed_at_ms));
+                continue;
+            }
+            let Some(newest_ms) = observed_at_ms else {
+                records.push(reject(RejectionReason::MissingOrFutureObservation, None));
+                continue;
+            };
+            if view.now_ms.saturating_sub(newest_ms) > config.max_staleness_ms {
+                records.push(reject(RejectionReason::StaleObservation, Some(newest_ms)));
+                continue;
+            }
+            if !roots.contains(&identity) {
+                records.push(reject(RejectionReason::NotARoot, Some(newest_ms)));
+                continue;
+            }
+            let report = advisory::assess(identity, view.provenance, view.session, view.monitor);
+            if report.state != ReportState::Reportable {
+                records.push(reject(
+                    RejectionReason::NotReportable(report.reasons),
+                    Some(newest_ms),
+                ));
+                continue;
+            }
+            let Some(members) =
+                tree::traverse(&forest, identity, &BTreeMap::new(), &BTreeSet::new())
+            else {
+                records.push(reject(RejectionReason::NotARoot, Some(newest_ms)));
+                continue;
+            };
+            let Some(coverage) = tree::coverage(view.history, &members.identities, view.now_ms)
+            else {
+                records.push(reject(RejectionReason::HistoryTooShort, Some(newest_ms)));
+                continue;
+            };
+            if view.now_ms.saturating_sub(coverage.latest_ms) > config.max_staleness_ms {
+                records.push(reject(
+                    RejectionReason::StaleObservation,
+                    Some(coverage.latest_ms),
+                ));
+                continue;
+            }
+            if coverage.ticks.len() < config.min_abandonment_ticks
+                || coverage.span_ms < config.min_abandonment_span_ms
+            {
+                records.push(reject(RejectionReason::HistoryTooShort, Some(newest_ms)));
+                continue;
+            }
+            let age_secs = (view.now_ms / 1_000).saturating_sub(identity.1);
+            if age_secs < config.min_abandonment_age_secs {
+                records.push(reject(
+                    RejectionReason::RootYoungerThanFloor,
+                    Some(newest_ms),
+                ));
+                continue;
+            }
+            let (previous_parent_pid, parent_changed_at_ms) = record.parent_transition();
+            // No transition plus a first parent PID of 1 means launchd supervised
+            // this root from its first observation; it was not adopted.
+            if record.parent_pid == Some(1) && parent_changed_at_ms.is_none() {
+                records.push(reject(RejectionReason::SupervisedRoot, Some(newest_ms)));
+                continue;
+            }
+            let active = report.attachment.verdict == AttachmentVerdict::Interactive
+                || report.attachment.terminal == TerminalEvidence::Present
+                || members.identities.iter().any(|member| {
+                    view.session
+                        .get(member)
+                        .is_some_and(|evidence| evidence.terminal() == TerminalEvidence::Present)
+                });
+            if active {
+                records.push(reject(RejectionReason::ActiveContext, Some(newest_ms)));
+                continue;
+            }
+            let complete_ticks: Vec<u64> = coverage
+                .ticks
+                .iter()
+                .filter(|tick| tick.summed_cpu_percent.is_some())
+                .map(|tick| tick.timestamp_ms)
+                .collect();
+            let busy_at = complete_ticks.iter().rev().find(|&&at| {
+                members.identities.iter().any(|member| {
+                    cpu_at(view, *member, at).is_some_and(|cpu| cpu > config.max_idle_cpu_percent)
+                })
+            });
+            if let Some(&at) = busy_at {
+                records.push(reject(RejectionReason::BusyDescendant, Some(at)));
+                continue;
+            }
+
+            let Some(row) = view.provenance.get(&identity) else {
+                records.push(reject(
+                    RejectionReason::NotReportable(vec![ReportReason::ProvenanceUnavailable]),
+                    Some(newest_ms),
+                ));
+                continue;
+            };
+            let current_parent = match row.parent {
+                ParentContext::Resolved {
+                    pid,
+                    start_time_secs,
+                } => Some((pid, start_time_secs)),
+                _ => None,
+            };
+            let previous = parent_changed_at_ms
+                .zip(previous_parent_pid)
+                .and_then(|(at, pid)| previous_parent(view.history, pid, at));
+            let previous_identity = previous.map(ProcessRecord::identity);
+            let changed = parent_changed_at_ms.is_some()
+                && previous_identity.is_some_and(|parent| Some(parent) != current_parent);
+            // A PID-only or absent parent cannot prove that an identity vanished.
+            let disappeared = previous.is_some_and(|parent| parent.disappeared_at_ms.is_some())
+                && previous_identity.is_some_and(|parent| !view.provenance.contains_key(&parent))
+                && current_parent.is_some();
+            let low_activity = complete_ticks.len() >= config.min_abandonment_ticks
+                && complete_ticks.iter().all(|&at| {
+                    members.identities.iter().all(|member| {
+                        cpu_at(view, *member, at)
+                            .is_some_and(|cpu| cpu <= config.max_idle_cpu_percent)
+                    })
+                });
+
+            let mut observed = Vec::new();
+            if changed {
+                observed.push(AbandonmentSignal::ParentIdentityChanged);
+            }
+            if disappeared {
+                observed.push(AbandonmentSignal::ParentIdentityDisappeared);
+            }
+            if low_activity {
+                observed.push(AbandonmentSignal::ProlongedLowActivity);
+            }
+            let unresolved = parent_changed_at_ms.is_some() && current_parent.is_none();
+            let mut inferred = Vec::new();
+            if age_secs > coverage.span_ms / 1_000 {
+                inferred.push(AbandonmentSignal::RootOlderThanHistory);
+            }
+            if matches!(
+                report.attachment.verdict,
+                AttachmentVerdict::Detached | AttachmentVerdict::NonInteractiveWrapper
+            ) || view
+                .session
+                .get(&identity)
+                .is_some_and(|evidence| evidence.terminal() == TerminalEvidence::Absent)
+            {
+                inferred.push(AbandonmentSignal::DetachedContext);
+            }
+            if coverage
+                .ticks
+                .last()
+                .is_some_and(|tick| tick.member_count > 1)
+            {
+                inferred.push(AbandonmentSignal::LingeringDescendants);
+            }
+            if unresolved {
+                inferred.push(AbandonmentSignal::AncestryUnresolved);
+            }
+            let contradictory = if unresolved {
+                vec![AbandonmentSignal::AncestryUnresolved]
+            } else {
+                Vec::new()
+            };
+
+            let lifecycle = |signal: &AbandonmentSignal| {
+                matches!(
+                    signal,
+                    AbandonmentSignal::ParentIdentityChanged
+                        | AbandonmentSignal::ParentIdentityDisappeared
+                )
+            };
+            if !observed.iter().any(lifecycle) {
+                records.push(reject(
+                    RejectionReason::LifecycleEvidenceMissing,
+                    Some(newest_ms),
+                ));
+                continue;
+            }
+            if observed.len() < config.min_abandonment_signals
+                || !observed.iter().any(|signal| !lifecycle(signal))
+            {
+                records.push(reject(
+                    RejectionReason::CorroborationMissing,
+                    Some(newest_ms),
+                ));
+                continue;
+            }
+
+            // The first CPU sample is a warm-up; one incomplete tick is allowed.
+            let mut confidence = if coverage.valid_cpu_ticks
+                == coverage.ticks.len().saturating_sub(1)
+                && low_activity
+                && !unresolved
+            {
+                Confidence::High
+            } else {
+                Confidence::Medium
+            };
+            if report.reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    ReportReason::MissingSessionEvidence
+                        | ReportReason::AncestryIncomplete
+                        | ReportReason::AncestryCycle
+                        | ReportReason::AncestryTooDeep
+                )
+            }) {
+                confidence = Confidence::Medium;
+            }
+            let subtree_rss_bytes = coverage
+                .ticks
+                .last()
+                .map_or(0, |tick| tick.summed_rss_bytes);
+            let mut evidence = FindingEvidence::from_record(record);
+            evidence.abandonment = Some(AbandonmentEvidence::new(
+                observed,
+                inferred,
+                contradictory,
+                members.member_count as usize,
+                subtree_rss_bytes,
+                age_secs,
+                coverage.ticks.len() as u32,
+                coverage.span_ms,
+                previous_parent_pid,
+                parent_changed_at_ms,
+            ));
+            let signals = evidence
+                .abandonment
+                .as_ref()
+                .map_or(0, |abandonment| abandonment.observed.len());
+            findings.push(AdvisoryFinding {
+                id: FindingId {
+                    pid: identity.0,
+                    start_time_secs: identity.1,
+                    kind: self.kind(),
+                },
+                confidence,
+                observed_at_ms: coverage.latest_ms,
+                explanation: format!(
+                    "tree of {} members showed {} corroborating signals across {} ticks over {} s with {} MiB summed memory; review this tree",
+                    members.member_count,
+                    signals,
+                    coverage.ticks.len(),
+                    coverage.span_ms / 1_000,
+                    subtree_rss_bytes / 1_048_576,
+                ),
+                evidence,
             });
             records.push(EvaluationRecord {
                 identity,
@@ -1854,22 +2225,22 @@ mod tests {
         use crate::session::SessionEvidence;
         use std::collections::BTreeMap;
 
-        const HOST: (u32, u64) = (100, 10);
-        const LAUNCHD: (u32, u64) = (1, 1);
+        pub(super) const HOST: (u32, u64) = (100, 10);
+        pub(super) const LAUNCHD: (u32, u64) = (1, 1);
         // Stage-02 coverage times: seven ticks spanning 120 s, the tree span floor.
-        const TIMES: [u64; 7] = [0, 1, 24_001, 48_001, 72_001, 96_001, 120_001];
-        const HOST_BYTES: u64 = 14 * 1_048_576 + 512 * 1024;
-        const WORKER_BYTES: u64 = 199 * 1_048_576 + 512 * 1024;
-        const CHILD_BYTES: u64 = 1_048_576;
+        pub(super) const TIMES: [u64; 7] = [0, 1, 24_001, 48_001, 72_001, 96_001, 120_001];
+        pub(super) const HOST_BYTES: u64 = 14 * 1_048_576 + 512 * 1024;
+        pub(super) const WORKER_BYTES: u64 = 199 * 1_048_576 + 512 * 1024;
+        pub(super) const CHILD_BYTES: u64 = 1_048_576;
 
-        fn parent_of(identity: (u32, u64)) -> ParentContext {
+        pub(super) fn parent_of(identity: (u32, u64)) -> ParentContext {
             ParentContext::Resolved {
                 pid: identity.0,
                 start_time_secs: identity.1,
             }
         }
 
-        fn row(
+        pub(super) fn row(
             pid: u32,
             start: u64,
             owner_uid: u32,
@@ -1886,11 +2257,13 @@ mod tests {
             }
         }
 
-        fn scan(rows: Vec<ProcessProvenance>) -> BTreeMap<(u32, u64), ProcessProvenance> {
+        pub(super) fn scan(
+            rows: Vec<ProcessProvenance>,
+        ) -> BTreeMap<(u32, u64), ProcessProvenance> {
             rows.into_iter().map(|row| (row.identity(), row)).collect()
         }
 
-        fn no_terminal(identity: (u32, u64)) -> SessionEvidence {
+        pub(super) fn no_terminal(identity: (u32, u64)) -> SessionEvidence {
             SessionEvidence {
                 pid: identity.0,
                 start_time_secs: identity.1,
@@ -1901,11 +2274,11 @@ mod tests {
             }
         }
 
-        fn session(rows: Vec<SessionEvidence>) -> BTreeMap<(u32, u64), SessionEvidence> {
+        pub(super) fn session(rows: Vec<SessionEvidence>) -> BTreeMap<(u32, u64), SessionEvidence> {
             rows.into_iter().map(|row| (row.identity(), row)).collect()
         }
 
-        fn snapshot(identity: (u32, u64), cpu: f32, memory: u64) -> ProcessSnapshot {
+        pub(super) fn snapshot(identity: (u32, u64), cpu: f32, memory: u64) -> ProcessSnapshot {
             ProcessSnapshot {
                 pid: identity.0,
                 parent_pid: None,
@@ -1916,7 +2289,10 @@ mod tests {
             }
         }
 
-        fn history(members: &[(u32, u64)], ticks: &[(u64, Vec<(f32, u64)>)]) -> ProcessHistory {
+        pub(super) fn history(
+            members: &[(u32, u64)],
+            ticks: &[(u64, Vec<(f32, u64)>)],
+        ) -> ProcessHistory {
             let mut h = ProcessHistory::new();
             for &(time, ref values) in ticks {
                 let processes: Vec<_> = members
@@ -1929,7 +2305,7 @@ mod tests {
             h
         }
 
-        fn idle_ticks(memories: &[u64]) -> Vec<(u64, Vec<(f32, u64)>)> {
+        pub(super) fn idle_ticks(memories: &[u64]) -> Vec<(u64, Vec<(f32, u64)>)> {
             TIMES
                 .iter()
                 .map(|&time| (time, memories.iter().map(|&bytes| (0.1, bytes)).collect()))
@@ -1960,7 +2336,7 @@ mod tests {
             evaluate_at(h, rows, s, 120_001)
         }
 
-        fn rejection(
+        pub(super) fn rejection(
             records: &[EvaluationRecord],
             identity: (u32, u64),
         ) -> Option<&RejectionReason> {
@@ -2330,6 +2706,477 @@ mod tests {
         #[test]
         fn tree_kind_is_not_action_eligible() {
             assert!(!FindingKind::MemoryTree.action_eligible());
+        }
+    }
+
+    mod abandonment_detector {
+        use super::tree_detector::{
+            CHILD_BYTES, HOST, HOST_BYTES, LAUNCHD, TIMES, idle_ticks, no_terminal, parent_of,
+            rejection, row, scan, session, snapshot,
+        };
+        use super::*;
+        use crate::provenance::ParentContext;
+        use crate::session::SessionEvidence;
+        use crate::tree::OverlapDecision;
+        use std::collections::BTreeMap;
+
+        // Start times are seconds; observation timestamps are milliseconds. A
+        // shift keeps the seven-tick window fresh while making the root old.
+        const SHIFT_MS: u64 = 4_000_000;
+        const OLD_PARENT: (u32, u64) = (50, 5);
+        const CHANGE_AT: usize = 3;
+
+        // (identity, parent PID before, parent PID after, first and last tick present)
+        type SampleRow = ((u32, u64), Option<u32>, Option<u32>, usize, usize);
+
+        fn memories() -> [u64; 4] {
+            // Row order: the exited parent first, then the subtree root.
+            [CHILD_BYTES, HOST_BYTES, CHILD_BYTES, CHILD_BYTES]
+        }
+
+        fn shifted(ticks: Vec<(u64, Vec<(f32, u64)>)>) -> Vec<(u64, Vec<(f32, u64)>)> {
+            ticks
+                .into_iter()
+                .map(|(time, values)| (time + SHIFT_MS, values))
+                .collect()
+        }
+
+        fn now_ms() -> u64 {
+            TIMES[TIMES.len() - 1] + SHIFT_MS
+        }
+
+        fn samples(change_at: usize) -> Vec<SampleRow> {
+            let last = TIMES.len() - 1;
+            vec![
+                (OLD_PARENT, None, None, 0, change_at - 1),
+                (HOST, Some(50), Some(1), 0, last),
+                ((101, 11), Some(100), Some(100), 0, last),
+                ((102, 12), Some(100), Some(100), 0, last),
+            ]
+        }
+
+        fn history(
+            rows: &[SampleRow],
+            ticks: &[(u64, Vec<(f32, u64)>)],
+            change_at: usize,
+        ) -> ProcessHistory {
+            let mut h = ProcessHistory::new();
+            for (index, &(time, ref values)) in ticks.iter().enumerate() {
+                let processes: Vec<_> = rows
+                    .iter()
+                    .zip(values)
+                    .filter(|&(&(_, _, _, first, last), _)| (first..=last).contains(&index))
+                    .map(
+                        |(&(identity, before, after, _, _), &(cpu, memory))| ProcessSnapshot {
+                            parent_pid: if index >= change_at { after } else { before },
+                            ..snapshot(identity, cpu, memory)
+                        },
+                    )
+                    .collect();
+                h.record_scan(time, &processes);
+            }
+            h
+        }
+
+        fn provenance_rows() -> BTreeMap<(u32, u64), ProcessProvenance> {
+            scan(vec![
+                row(1, 1, 0, ParentContext::NoParent, "launchd"),
+                row(100, 10, 501, parent_of(LAUNCHD), "claude"),
+                row(101, 11, 501, parent_of(HOST), "worker"),
+                row(102, 12, 501, parent_of(HOST), "worker"),
+            ])
+        }
+
+        fn sessions() -> BTreeMap<(u32, u64), SessionEvidence> {
+            session(vec![
+                no_terminal(LAUNCHD),
+                no_terminal(HOST),
+                no_terminal((101, 11)),
+                no_terminal((102, 12)),
+            ])
+        }
+
+        fn evaluate_at(
+            h: &ProcessHistory,
+            rows: &BTreeMap<(u32, u64), ProcessProvenance>,
+            s: &BTreeMap<(u32, u64), SessionEvidence>,
+            now: u64,
+        ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+            let view = EvaluationView {
+                history: h,
+                provenance: rows,
+                session: s,
+                monitor: None,
+                now_ms: now,
+            };
+            IdleAbandonmentDetector.evaluate(&view, &DetectorConfig::default())
+        }
+
+        fn evaluate(
+            h: &ProcessHistory,
+            rows: &BTreeMap<(u32, u64), ProcessProvenance>,
+            s: &BTreeMap<(u32, u64), SessionEvidence>,
+        ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+            evaluate_at(h, rows, s, now_ms())
+        }
+
+        #[test]
+        fn stale_reparented_tree_is_reported() {
+            let h = history(
+                &samples(CHANGE_AT),
+                &shifted(idle_ticks(&memories())),
+                CHANGE_AT,
+            );
+            let rows = provenance_rows();
+            let (findings, records) = evaluate(&h, &rows, &sessions());
+
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let finding = &findings[0];
+            assert_eq!(
+                finding.id,
+                FindingId {
+                    pid: 100,
+                    start_time_secs: 10,
+                    kind: FindingKind::Abandoned
+                }
+            );
+            assert_eq!(finding.confidence, Confidence::High);
+            let evidence = finding.evidence.abandonment.as_ref().unwrap();
+            for signal in [
+                AbandonmentSignal::ParentIdentityChanged,
+                AbandonmentSignal::ParentIdentityDisappeared,
+                AbandonmentSignal::ProlongedLowActivity,
+            ] {
+                assert!(evidence.observed.contains(&signal), "{signal:?}");
+            }
+            assert_eq!(evidence.member_count, 3);
+            assert_eq!(evidence.subtree_rss_bytes, HOST_BYTES + 2 * CHILD_BYTES);
+            assert_eq!(evidence.observed_ticks, 7);
+            assert_eq!(evidence.previous_parent_pid, Some(50));
+            assert_eq!(
+                evidence.parent_changed_at_ms,
+                Some(TIMES[CHANGE_AT] + SHIFT_MS)
+            );
+            assert!(rejection(&records, HOST).is_none());
+            for word in ["abandoned", "orphan", "kill", "SIGTERM", "safe"] {
+                assert!(!finding.explanation.contains(word), "{word}");
+            }
+        }
+
+        #[test]
+        fn fresh_daemon_with_spare_worker_is_not_reported() {
+            let young: (u32, u64) = (100, now_ms() / 1_000 - 10);
+            let rows = scan(vec![
+                row(1, 1, 0, ParentContext::NoParent, "launchd"),
+                row(young.0, young.1, 501, parent_of(LAUNCHD), "claude"),
+                row(101, 11, 501, parent_of(young), "worker"),
+            ]);
+            let samples = [
+                (young, Some(1), Some(1), 0, 6),
+                ((101, 11), Some(100), Some(100), 0, 6),
+            ];
+            let h = history(
+                &samples,
+                &shifted(idle_ticks(&[HOST_BYTES, CHILD_BYTES])),
+                3,
+            );
+            let s = session(vec![no_terminal(LAUNCHD), no_terminal(young)]);
+            let (findings, records) = evaluate(&h, &rows, &s);
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, young),
+                Some(&RejectionReason::RootYoungerThanFloor)
+            );
+        }
+
+        #[test]
+        fn launchd_supervised_service_is_not_reported() {
+            let mut samples = samples(CHANGE_AT);
+            samples[1].1 = Some(1);
+            samples[1].2 = Some(1);
+            let h = history(&samples, &shifted(idle_ticks(&memories())), CHANGE_AT);
+            let (findings, records) = evaluate(&h, &provenance_rows(), &sessions());
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::SupervisedRoot)
+            );
+        }
+
+        #[test]
+        fn active_detached_session_is_not_reported() {
+            let h = history(
+                &samples(CHANGE_AT),
+                &shifted(idle_ticks(&memories())),
+                CHANGE_AT,
+            );
+            let rows = provenance_rows();
+            let mut active = no_terminal(LAUNCHD);
+            active.tty = Some(3);
+            let s = session(vec![
+                active,
+                no_terminal(HOST),
+                no_terminal((101, 11)),
+                no_terminal((102, 12)),
+            ]);
+            let (findings, records) = evaluate(&h, &rows, &s);
+
+            assert!(findings.is_empty(), "{findings:?}");
+            // Positive terminal evidence suppresses report eligibility before
+            // the detector's ActiveContext step can see it.
+            assert!(matches!(
+                rejection(&records, HOST),
+                Some(RejectionReason::NotReportable(reasons))
+                    if reasons.contains(&crate::advisory::ReportReason::InteractiveAncestorTerminal)
+            ));
+            // Only this tick is consulted: a detached current tick restores the finding.
+            assert_eq!(evaluate(&h, &rows, &sessions()).0.len(), 1);
+        }
+
+        #[test]
+        fn unknown_parent_caps_confidence() {
+            let h = history(
+                &samples(CHANGE_AT),
+                &shifted(idle_ticks(&memories())),
+                CHANGE_AT,
+            );
+            let mut rows = provenance_rows();
+            rows.insert(HOST, row(100, 10, 501, ParentContext::PidOnly(1), "claude"));
+            let (findings, _) = evaluate(&h, &rows, &sessions());
+
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].confidence, Confidence::Medium);
+            let evidence = findings[0].evidence.abandonment.as_ref().unwrap();
+            assert!(
+                evidence
+                    .observed
+                    .contains(&AbandonmentSignal::ParentIdentityChanged)
+            );
+            assert!(
+                evidence
+                    .observed
+                    .contains(&AbandonmentSignal::ProlongedLowActivity)
+            );
+            assert!(
+                !evidence
+                    .observed
+                    .contains(&AbandonmentSignal::ParentIdentityDisappeared)
+            );
+            assert!(
+                evidence
+                    .inferred
+                    .contains(&AbandonmentSignal::AncestryUnresolved)
+            );
+            assert_eq!(
+                evidence.contradictory,
+                vec![AbandonmentSignal::AncestryUnresolved]
+            );
+        }
+
+        #[test]
+        fn incomplete_history_caps_confidence() {
+            let mut ticks = shifted(idle_ticks(&memories()));
+            ticks[4].1[2].0 = f32::NAN;
+            let h = history(&samples(CHANGE_AT), &ticks, CHANGE_AT);
+            let (findings, records) = evaluate(&h, &provenance_rows(), &sessions());
+
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].confidence, Confidence::Medium);
+            assert!(rejection(&records, HOST).is_none());
+        }
+
+        #[test]
+        fn pid_reuse_does_not_inherit_a_parent_transition() {
+            let mut samples = samples(CHANGE_AT);
+            samples.push(((50, 6), None, None, CHANGE_AT, 6));
+            for sample in &mut samples[1..=2] {
+                sample.1 = Some(50);
+                sample.2 = Some(50);
+            }
+            let memories = [
+                CHILD_BYTES,
+                HOST_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+            ];
+            let h = history(&samples, &shifted(idle_ticks(&memories)), CHANGE_AT);
+            let rows = provenance_rows();
+            let (findings, records) = evaluate(&h, &rows, &sessions());
+
+            let claimed_at = TIMES[CHANGE_AT] + SHIFT_MS;
+            assert_eq!(
+                previous_parent(&h, 50, claimed_at).map(ProcessRecord::identity),
+                Some(OLD_PARENT)
+            );
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::LifecycleEvidenceMissing)
+            );
+            assert_eq!(h.get((50, 6)).unwrap().parent_transition(), (None, None));
+        }
+
+        #[test]
+        fn daemon_restart_starts_without_lifecycle_evidence() {
+            let rows = provenance_rows();
+            let s = sessions();
+            let empty = ProcessHistory::new();
+            assert_eq!(
+                rejection(&evaluate(&empty, &rows, &s).1, HOST),
+                Some(&RejectionReason::NoHistoryRow)
+            );
+            let mut samples = samples(CHANGE_AT);
+            samples[1].1 = Some(50);
+            samples[1].2 = Some(50);
+            let h = history(&samples, &shifted(idle_ticks(&memories())), CHANGE_AT);
+            let (findings, records) = evaluate(&h, &rows, &s);
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::LifecycleEvidenceMissing)
+            );
+        }
+
+        #[test]
+        fn observed_parent_exit_is_reported() {
+            let change_at = 5;
+            let h = history(
+                &samples(change_at),
+                &shifted(idle_ticks(&memories())),
+                change_at,
+            );
+            let rows = provenance_rows();
+            let (findings, _) = evaluate(&h, &rows, &sessions());
+
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let evidence = findings[0].evidence.abandonment.as_ref().unwrap();
+            assert!(
+                evidence
+                    .observed
+                    .contains(&AbandonmentSignal::ParentIdentityDisappeared)
+            );
+            assert_eq!(
+                evidence.parent_changed_at_ms,
+                Some(TIMES[change_at] + SHIFT_MS)
+            );
+            assert!(h.get(OLD_PARENT).unwrap().disappeared_at_ms.is_some());
+            assert!(!rows.contains_key(&OLD_PARENT));
+        }
+
+        #[test]
+        fn age_without_history_is_not_corroboration() {
+            let memories = memories();
+            let ticks: Vec<_> = [0, 60_000, 120_001]
+                .iter()
+                .map(|&time| {
+                    (
+                        time + SHIFT_MS,
+                        memories.iter().map(|&bytes| (0.1, bytes)).collect(),
+                    )
+                })
+                .collect();
+            let mut samples = samples(CHANGE_AT);
+            samples[1].1 = Some(50);
+            samples[1].2 = Some(50);
+            let h = history(&samples, &ticks, CHANGE_AT);
+            let (findings, records) = evaluate(&h, &provenance_rows(), &sessions());
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::LifecycleEvidenceMissing)
+            );
+        }
+
+        #[test]
+        fn busy_descendant_is_rejected() {
+            let mut ticks = shifted(idle_ticks(&memories()));
+            ticks[6].1[2].0 = 5.0;
+            let h = history(&samples(CHANGE_AT), &ticks, CHANGE_AT);
+            let (findings, records) = evaluate(&h, &provenance_rows(), &sessions());
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::BusyDescendant)
+            );
+        }
+
+        #[test]
+        fn nested_roots_collapse_to_the_outermost() {
+            let samples = [
+                (OLD_PARENT, None, None, 0, CHANGE_AT - 1),
+                (HOST, Some(50), Some(1), 0, 6),
+                ((101, 11), Some(100), Some(100), 0, 6),
+                ((102, 12), Some(101), Some(101), 0, 6),
+            ];
+            let memories = [CHILD_BYTES, HOST_BYTES, CHILD_BYTES, CHILD_BYTES];
+            let h = history(&samples, &shifted(idle_ticks(&memories)), CHANGE_AT);
+            let rows = scan(vec![
+                row(1, 1, 0, ParentContext::NoParent, "launchd"),
+                row(100, 10, 501, parent_of(LAUNCHD), "claude"),
+                row(101, 11, 501, parent_of(HOST), "worker"),
+                row(102, 12, 501, parent_of((101, 11)), "worker"),
+            ]);
+            let s = session(vec![
+                no_terminal(LAUNCHD),
+                no_terminal(HOST),
+                no_terminal((101, 11)),
+            ]);
+            let (findings, records) = evaluate(&h, &rows, &s);
+
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].id.identity(), HOST);
+            assert_eq!(
+                rejection(&records, (101, 11)),
+                Some(&RejectionReason::NotARoot)
+            );
+        }
+
+        #[test]
+        fn abandonment_suppresses_tree_for_the_same_root() {
+            let bare = || AdvisoryFinding {
+                id: FindingId {
+                    pid: 100,
+                    start_time_secs: 10,
+                    kind: FindingKind::MemoryTree,
+                },
+                confidence: Confidence::High,
+                observed_at_ms: now_ms(),
+                explanation: String::new(),
+                evidence: FindingEvidence {
+                    sample_count: 0,
+                    span_ms: 0,
+                    cpu: None,
+                    memory: None,
+                    detachment: None,
+                    tree: None,
+                    abandonment: None,
+                },
+            };
+            let tree = bare();
+            let mut abandonment = bare();
+            abandonment.id.kind = FindingKind::Abandoned;
+            let mut findings = vec![tree.clone(), abandonment.clone()];
+            let decisions = tree::suppress_overlaps(&mut findings, &provenance_rows());
+
+            assert_eq!(findings, vec![abandonment.clone()]);
+            assert_eq!(
+                decisions,
+                vec![OverlapDecision {
+                    removed: tree.id,
+                    kept: abandonment.id,
+                }]
+            );
+        }
+
+        #[test]
+        fn abandonment_kind_is_not_action_eligible() {
+            assert!(!FindingKind::Abandoned.action_eligible());
         }
     }
 }
