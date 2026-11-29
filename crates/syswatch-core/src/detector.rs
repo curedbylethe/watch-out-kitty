@@ -1,9 +1,8 @@
 //! History-only candidates are not findings or eligibility decisions.
 //! They do not establish that a process is idle, abandoned, or safe to terminate.
 //! A zero start time is unverifiable, so it is never a candidate. This is advisory
-//! only; ordinary telemetry still displays such a process. The detached verdict
-//! is evaluated from the current scan's evidence across the observation window
-//! and is not retained per scan.
+//! only; ordinary telemetry still displays such a process. A detached run counts
+//! only scans that history marked as non-interactive shell-wrapper scans.
 
 use std::collections::BTreeSet;
 
@@ -294,7 +293,8 @@ impl Detector for IdleMemoryDetector {
     }
 }
 
-/// Consecutive scans at the process interval, ending at the newest observation.
+/// Consecutive wrapper-marked scans at the process interval, ending at the
+/// newest observation. An unmarked newest observation is an empty run.
 struct DetachedRun {
     scans: usize,
     span_ms: u64,
@@ -302,25 +302,43 @@ struct DetachedRun {
 }
 
 fn detached_run(record: &ProcessRecord, now_ms: u64, config: &DetectorConfig) -> DetachedRun {
-    let mut timestamps: Vec<u64> = record
+    let mut scans: Vec<(u64, bool)> = record
         .observations()
         .iter()
-        .map(|observation| observation.timestamp_ms)
-        .filter(|timestamp| *timestamp <= now_ms)
+        .filter(|observation| observation.timestamp_ms <= now_ms)
+        .map(|observation| {
+            (
+                observation.timestamp_ms,
+                observation.non_interactive_wrapper,
+            )
+        })
         .collect();
-    timestamps.sort_unstable();
-    timestamps.dedup();
-    let newest_ms = timestamps.last().copied().unwrap_or(0);
-    let mut start = timestamps.len().saturating_sub(1);
+    // An unmarked duplicate sorts first and wins, so a timestamp counts only
+    // when every observation at it was a wrapper scan.
+    scans.sort_unstable();
+    scans.dedup_by_key(|scan| scan.0);
+    let Some(&(newest_ms, true)) = scans.last() else {
+        let newest_ms = scans.last().map_or(0, |scan| scan.0);
+        return DetachedRun {
+            scans: 0,
+            span_ms: 0,
+            started_at_ms: newest_ms,
+        };
+    };
+    let mut start = scans.len() - 1;
     // Accept scheduler jitter, but not a missed tick: a gap of two intervals
-    // means one scan is missing, so the run cannot be called consecutive.
-    while start > 0 && timestamps[start] - timestamps[start - 1] < 2 * config.scan_interval_ms {
+    // means one scan is missing, so the run cannot be called consecutive. An
+    // interactive, unknown or plain detached scan is unmarked and ends the run.
+    while start > 0
+        && scans[start - 1].1
+        && scans[start].0 - scans[start - 1].0 < 2 * config.scan_interval_ms
+    {
         start -= 1;
     }
     DetachedRun {
-        scans: timestamps.len() - start,
-        span_ms: newest_ms.saturating_sub(timestamps.get(start).copied().unwrap_or(newest_ms)),
-        started_at_ms: timestamps.get(start).copied().unwrap_or(newest_ms),
+        scans: scans.len() - start,
+        span_ms: newest_ms - scans[start].0,
+        started_at_ms: scans[start].0,
     }
 }
 
@@ -466,9 +484,6 @@ impl Detector for DetachedContextDetector {
             }
 
             let mut evidence = FindingEvidence::from_record(record);
-            // shortcut: history retains CPU and memory only, so the current
-            // scan's detached verdict stands for the run. Add per-scan
-            // attachment retention to verify every scan independently.
             evidence.detachment = Some(DetachmentEvidence {
                 run_scans: run.scans,
                 corroborator,
@@ -981,6 +996,7 @@ mod tests {
         });
         for &(time, cpu, memory) in samples {
             history.record_scan(time, &[process(cpu, memory)]);
+            history.mark_non_interactive_wrapper((42, 1), time);
         }
         history
     }
@@ -1172,6 +1188,49 @@ mod tests {
         let sparse: Vec<(u64, f32, u64)> = (0..12).map(|i| (i * 30_000, 0.0, 1_024)).collect();
         assert_eq!(
             rejection_for(&detached_history(&sparse), &rows, &session, 330_000),
+            RejectionReason::DetachedRunTooShort
+        );
+    }
+
+    #[test]
+    fn a_run_counts_only_wrapper_scans_ending_at_the_newest() {
+        let rows = detached_rows(1);
+        let session = detached_session(&[42, 50], Some(0));
+        // Sixty interactive scans with busy CPU, then one wrapper scan.
+        let mut history = ProcessHistory::with_limits(HistoryLimits {
+            max_observations_per_process: 100,
+            ..Default::default()
+        });
+        for (time, _, memory) in detached_samples(0.0, 1_024) {
+            history.record_scan(time, &[process(2.5, memory)]);
+        }
+        history.mark_non_interactive_wrapper((42, 1), 302_400);
+        assert_eq!(
+            rejection_for(&history, &rows, &session, 302_400),
+            RejectionReason::DetachedRunTooShort
+        );
+
+        // An unmarked scan in the middle resets the run to the scans after it.
+        let mut history = ProcessHistory::with_limits(HistoryLimits {
+            max_observations_per_process: 100,
+            ..Default::default()
+        });
+        for (index, (time, _, memory)) in detached_samples(0.0, 1_024).into_iter().enumerate() {
+            history.record_scan(time, &[process(2.5, memory)]);
+            if index != 30 {
+                history.mark_non_interactive_wrapper((42, 1), time);
+            }
+        }
+        assert_eq!(
+            rejection_for(&history, &rows, &session, 302_400),
+            RejectionReason::DetachedSpanTooShort
+        );
+
+        // A newest scan that is not a wrapper scan leaves no run at all.
+        let mut history = detached_history(&detached_samples(0.0, 1_024));
+        history.record_scan(307_440, &[process(0.0, 1_024)]);
+        assert_eq!(
+            rejection_for(&history, &rows, &session, 307_440),
             RejectionReason::DetachedRunTooShort
         );
     }

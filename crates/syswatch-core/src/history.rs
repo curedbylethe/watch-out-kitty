@@ -373,6 +373,9 @@ pub struct ProcessObservation {
     pub cpu_usage_percent: Option<f32>,
     /// Process memory in bytes.
     pub memory_bytes: u64,
+    /// Whether this scan's attachment verdict was a non-interactive shell
+    /// wrapper. Set by [`ProcessHistory::mark_non_interactive_wrapper`].
+    pub non_interactive_wrapper: bool,
 }
 
 /// Retention limits for process history.
@@ -484,6 +487,7 @@ impl ProcessHistory {
                         timestamp_ms,
                         cpu_usage_percent: None,
                         memory_bytes: process.memory_bytes,
+                        non_interactive_wrapper: false,
                     });
                     entry.insert(ProcessRecord {
                         pid: process.pid,
@@ -510,6 +514,7 @@ impl ProcessHistory {
                             .is_finite()
                             .then_some(process.cpu_usage_percent),
                         memory_bytes: process.memory_bytes,
+                        non_interactive_wrapper: false,
                     });
                 }
             }
@@ -549,6 +554,21 @@ impl ProcessHistory {
             for (_, _, identity) in eviction_order.into_iter().take(excess) {
                 self.records.remove(&identity);
             }
+        }
+    }
+
+    /// Marks the identity's observation at `timestamp_ms` as a scan whose
+    /// attachment verdict was a non-interactive shell wrapper. An unmarked
+    /// observation ends a detached run.
+    pub fn mark_non_interactive_wrapper(&mut self, identity: (u32, u64), timestamp_ms: u64) {
+        if let Some(observation) = self.records.get_mut(&identity).and_then(|record| {
+            record
+                .observations
+                .iter_mut()
+                .rev()
+                .find(|observation| observation.timestamp_ms == timestamp_ms)
+        }) {
+            observation.non_interactive_wrapper = true;
         }
     }
 
