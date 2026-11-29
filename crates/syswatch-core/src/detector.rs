@@ -1489,11 +1489,8 @@ impl Detector for DuplicateWorkerDetector {
                 );
                 continue;
             };
-            let interactive = view
-                .session
-                .get(&identity)
-                .is_some_and(|evidence| evidence.terminal() == TerminalEvidence::Present);
             let report = advisory::assess(identity, view.provenance, view.session, view.monitor);
+            let interactive = report.attachment.verdict == AttachmentVerdict::Interactive;
             if report.state != ReportState::Reportable {
                 rejections.insert(
                     identity,
@@ -1511,10 +1508,9 @@ impl Detector for DuplicateWorkerDetector {
             let Some((bucket, parent, session, pgrp)) =
                 supervisor_bucket(row, view.session.get(&identity))
             else {
-                rejections.insert(
-                    identity,
-                    (Some(newest_ms), RejectionReason::FamilyUnresolved),
-                );
+                rejections
+                    .entry(identity)
+                    .or_insert((Some(newest_ms), RejectionReason::FamilyUnresolved));
                 continue;
             };
 
@@ -1536,17 +1532,18 @@ impl Detector for DuplicateWorkerDetector {
             let mut idle_span_ms = 0;
             let mut candidate_observed_at_ms = newest_ms;
             if let Some(at) = busy_at {
-                rejections.insert(identity, (Some(at), RejectionReason::CpuAboveIdleCeiling));
+                rejections
+                    .entry(identity)
+                    .or_insert((Some(at), RejectionReason::CpuAboveIdleCeiling));
             } else {
                 let valid: Vec<_> = observations
                     .iter()
                     .filter(|observation| observation.cpu_usage_percent.is_some())
                     .collect();
                 if valid.len() < config.min_worker_observations {
-                    rejections.insert(
-                        identity,
-                        (Some(newest_ms), RejectionReason::InsufficientHistory),
-                    );
+                    rejections
+                        .entry(identity)
+                        .or_insert((Some(newest_ms), RejectionReason::InsufficientHistory));
                 } else {
                     let first_ms = valid
                         .iter()
@@ -1562,12 +1559,12 @@ impl Detector for DuplicateWorkerDetector {
                     idle_span_ms = last_ms.saturating_sub(first_ms);
                     if view.now_ms.saturating_sub(last_ms) > config.max_worker_staleness_ms {
                         rejections
-                            .insert(identity, (Some(last_ms), RejectionReason::StaleObservation));
+                            .entry(identity)
+                            .or_insert((Some(last_ms), RejectionReason::StaleObservation));
                     } else if idle_span_ms < config.min_worker_span_ms {
-                        rejections.insert(
-                            identity,
-                            (Some(last_ms), RejectionReason::InsufficientHistory),
-                        );
+                        rejections
+                            .entry(identity)
+                            .or_insert((Some(last_ms), RejectionReason::InsufficientHistory));
                     } else {
                         idle = true;
                     }
@@ -4814,6 +4811,48 @@ mod tests {
                 rejection(&records, MEMBERS[2]),
                 Some(&RejectionReason::RedundancyUncorroborated)
             );
+        }
+
+        #[test]
+        fn busy_interactive_peer_keeps_report_rejection() {
+            let families: Vec<_> = MEMBERS
+                .iter()
+                .map(|_| family(ExecutableRole::Daemon, "apps"))
+                .collect();
+            let h = history(&MEMBERS, &families, &[2]);
+            let rows = rows(&MEMBERS, &[501; 3], parent_of(SUPERVISOR));
+            let s = sessions(&MEMBERS, &[Some(1); 3], &[Some(0), Some(0), Some(3)]);
+            let (findings, records) = evaluate_worker(&h, &rows, &s);
+            assert!(findings.is_empty());
+            assert!(matches!(
+                rejection(&records, MEMBERS[2]),
+                Some(RejectionReason::NotReportable(_))
+            ));
+        }
+
+        #[test]
+        fn interactive_ancestor_blocks_worker_group() {
+            let members = [MEMBERS[0], MEMBERS[1], MEMBERS[2], (103, START)];
+            let families: Vec<_> = members
+                .iter()
+                .map(|_| family(ExecutableRole::Daemon, "apps"))
+                .collect();
+            let h = history(&members, &families, &[]);
+            let mut rows = rows(&members, &[501; 4], parent_of(SUPERVISOR));
+            rows.insert(
+                SUPERVISOR,
+                row(
+                    SUPERVISOR.0,
+                    SUPERVISOR.1,
+                    501,
+                    ParentContext::NoParent,
+                    "zsh",
+                ),
+            );
+            let mut s = sessions(&members, &[Some(1); 4], &[Some(0); 4]);
+            s.extend(sessions(&[SUPERVISOR], &[Some(1)], &[Some(3)]));
+            let (findings, _) = evaluate_worker(&h, &rows, &s);
+            assert!(findings.is_empty());
         }
 
         #[test]
