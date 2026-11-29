@@ -8,6 +8,7 @@ pub mod config;
 pub mod detector;
 pub mod eligibility;
 pub mod evaluation;
+pub mod exe_family;
 pub mod explain;
 pub mod findings;
 pub mod history;
@@ -46,6 +47,9 @@ pub use eligibility::{
 };
 pub use evaluation::{
     Detector, EvaluationOutcome, EvaluationRecord, EvaluationView, RejectionReason,
+};
+pub use exe_family::{
+    ExeVersion, ExecutableFamily, ExecutableObservation, ExecutableRole, LinkState, ResolveCache,
 };
 pub use explain::{
     DetectorEvaluation, Disposition, Explanation, ExplanationQuery, ReportVerdict, Resolution,
