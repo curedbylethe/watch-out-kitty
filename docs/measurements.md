@@ -32,10 +32,11 @@ socket.
 An advisory finding describes a process identity, finding kind, confidence,
 observation time, explanation, and evidence aggregated from retained process
 history samples. Evidence covers sampled CPU and memory activity; a detached
-finding also records its corroborator and run length, and an abandonment finding
-records its classified signals and aggregates. The kind is `cpu`, `memory`,
-`tree`, `detached` or `abandonment`. Only `memory` is action-eligible; the other
-kinds are read-only advice.
+finding also records its corroborator and run length, an abandonment finding
+records its classified signals and aggregates, and a generation finding records
+sanitized observed version strings and idle-history aggregates. The kind is
+`cpu`, `memory`, `tree`, `detached`, `abandonment` or `generation`. Only `memory`
+is action-eligible; the other kinds are read-only advice.
 
 Confidence describes evidence coverage for the finding's kind. Low means fewer
 than two retained observations support the finding, or no valid measurement
@@ -143,6 +144,21 @@ cover evaluation only. They do not measure per-scan collection,
 provenance or session reads, history insertion, a coverage join on a real scan,
 IPC, or rendering, and they are not a wall-clock budget for the daemon path.
 
+The generation detector groups current-scan identities by executable family and
+owner UID. A group needs at least two distinct recognized versions in that scan;
+each member numerically below the newest observed version is a candidate. The
+provisional floors (Q-04) are a start time at least 3 600 seconds old, at least
+six valid observations spanning at least 120 000 milliseconds, no retained tick
+above 1.0% CPU, and a newest supporting observation no older than 30 000
+milliseconds. A missing or replaced executable is evidence on a candidate that
+already clears those gates, never a finding on its own. Evidence carries
+`older_version` and `newer_version` sanitized to digits and dots and capped at
+32 bytes, `version_recognized`, `observed_versions`, `newer_generation_seen`,
+`executable_missing`, `executable_replaced`, `age_secs` and `idle_ticks`. The
+versions describe what was observed, never what is installed, current or latest.
+No names, paths, argv, environment data or symlink targets are carried. The
+`generation` kind is advisory only and never action-eligible.
+
 ### Advisory eligibility
 
 Report eligibility and action eligibility are separate assessments. Report
@@ -183,9 +199,9 @@ evidence; a process whose chain does not fit is not read and stays unknown.
 
 ### Evaluation records and explanations
 Once the observation window is ready, each process tick produces one
-evaluation record per process per detector, with a named outcome. The four
-detectors are idle memory, detached context, tree and abandonment. The daemon caches at most
-four records per process, 4096 at the default process limit, for that tick, and
+evaluation record per process per detector, with a named outcome. The five
+detectors are idle memory, detached context, tree, abandonment and executable
+generation. The daemon caches at most five records per process, 5 120 at the default process limit, for that tick, and
 keeps no uncapped copy. Records are kept in identity order, so an
 identity beyond the bound explains as not evaluated. The records never cross the socket as raw session evidence: `wok
 explain` serves typed reasons, verdicts and detector outcomes from the cached
@@ -218,7 +234,7 @@ applies the signal to whichever process holds the PID when the signal is sent;
 macOS has no `pidfd`, so identity-safe signalling is not atomic. Prohibited:
 SIGKILL, escalation, retry, force, sudo, bulk actions, and advisor-triggered
 actions. The preflight performs no lookup of its own. The close requests carry its
-typed result over the socket; the protocol is at version 4.
+typed result over the socket; the protocol is at version 5.
 
 The daemon runs preflight itself, on its latest cached scan, which supplies the
 processes, provenance, and monitor identity together. A separate read-only
@@ -282,6 +298,6 @@ SIGKILL, retries, escalates, uses sudo, or acts on several processes. Background
 sampling, advisory findings, and any Kitty rendering stay read-only. A requested
 signal is not an exit: the kernel applies it to whichever process holds the PID at
 delivery, and macOS has no `pidfd` to close that gap. `wok close` refuses every
-advisory-only reference (`cpu`, `tree`, `detached`, `abandonment`) before connecting, as a
+advisory-only reference (`cpu`, `tree`, `detached`, `abandonment`, `generation`) before connecting, as a
 courtesy; the core preflight is the guard. A dismissed memory finding can still
 be closed by its full reference; the preview shows its current evidence.
