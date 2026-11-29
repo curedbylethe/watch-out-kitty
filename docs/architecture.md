@@ -60,6 +60,7 @@ environment data.
 | `crates/syswatch-core` | Telemetry library |
 | `crates/syswatch-core/src/collector.rs` | System sampling |
 | `crates/syswatch-core/src/provenance.rs` | Internal process provenance metadata |
+| `crates/syswatch-core/src/exe_family.rs` | Sanitized executable family, version and role identification |
 | `crates/syswatch-core/src/session.rs` | Collector advisory terminal and session evidence |
 | `crates/syswatch-core/src/config.rs` | Validated monitoring intervals |
 | `crates/syswatch-core/src/detector.rs` | Advisory idle memory, detached-context, idle-process-tree and idle-abandonment detectors |
