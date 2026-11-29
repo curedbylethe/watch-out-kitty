@@ -258,6 +258,17 @@ pub fn render_inspect(
         }
         lines.join("\n")
     });
+    let worker = evidence.worker.as_ref().map(|worker| {
+        format!(
+            "  Peers: {} comparable, {} idle, role {}\n  Corroboration: shared supervisor {}, shared session {}\n  Observed span: {:.1}s",
+            worker.peer_count,
+            worker.idle_peers,
+            worker.role,
+            worker.shared_supervisor,
+            worker.shared_session,
+            worker.observed_span_ms as f64 / 1000.0,
+        )
+    });
     let cpu = match (&evidence.cpu, &evidence.tree) {
         (None, _) => "  CPU: not measured".to_owned(),
         (Some(cpu), None) => format!(
@@ -298,6 +309,9 @@ pub fn render_inspect(
     }
     if let Some(generation) = generation {
         evidence_lines.push(generation);
+    }
+    if let Some(worker) = worker {
+        evidence_lines.push(worker);
     }
     evidence_lines.extend([samples, cpu, memory]);
     let evidence_lines = evidence_lines.join("\n");
@@ -555,6 +569,10 @@ fn rejection_reason_text(reason: &RejectionReason) -> String {
         RejectionReason::NoNewerGenerationObserved => "no newer generation observed".to_owned(),
         RejectionReason::GenerationNotIdle => "generation not idle".to_owned(),
         RejectionReason::InsufficientHistory => "insufficient history".to_owned(),
+        RejectionReason::RedundancyUncorroborated => "redundancy uncorroborated".to_owned(),
+        RejectionReason::MultipleSessions => "multiple sessions".to_owned(),
+        RejectionReason::RoleUnrecognized => "role unrecognized".to_owned(),
+        RejectionReason::FamilyUnresolved => "family unresolved".to_owned(),
         RejectionReason::NotReportable(reasons) => format!(
             "not reportable: {}",
             reasons
@@ -693,7 +711,7 @@ mod tests {
         findings::{
             AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, CpuActivity,
             FindingEvidence, FindingId, FindingKind, GenerationEvidence, MemoryActivity,
-            TreeEvidence,
+            TreeEvidence, WorkerEvidence, WorkerRole,
         },
         preflight::{PreflightAssessment, PreflightConclusion, PreflightReason, RequestedAction},
         protocol::{ErrorCode, PROTOCOL_VERSION, ProtocolError, Response},
@@ -960,6 +978,7 @@ mod tests {
                 tree: None,
                 abandonment: None,
                 generation: None,
+                worker: None,
             },
         }
     }
@@ -1019,6 +1038,7 @@ mod tests {
             tree: None,
             abandonment: None,
             generation: None,
+            worker: None,
         };
         let rendered = render_inspect(
             &suggestions(vec![found]),
@@ -1075,6 +1095,7 @@ mod tests {
             }),
             abandonment: None,
             generation: None,
+            worker: None,
         };
         let rendered = render_inspect(
             &suggestions(vec![found]),
@@ -1127,6 +1148,36 @@ mod tests {
     }
 
     #[test]
+    fn inspect_renders_worker_evidence_without_peer_identities() {
+        let mut found = inspect_finding(
+            42,
+            1_700_000_000,
+            FindingKind::DuplicateWorker,
+            "comparable idle background processes: 3 peers, 2 idle, shared supervisor true, shared session true, span 120 s; review this group",
+        );
+        found.evidence.worker = Some(WorkerEvidence {
+            peer_count: 3,
+            idle_peers: 2,
+            shared_supervisor: true,
+            shared_session: true,
+            role: WorkerRole::Daemon,
+            observed_span_ms: 120_001,
+        });
+        let rendered = render_inspect(
+            &suggestions(vec![found]),
+            reference(42, 1_700_000_000, FindingKind::DuplicateWorker),
+            NOW,
+        )
+        .unwrap();
+        assert!(rendered.starts_with("Finding: 42-1700000000-worker\nKind: worker\n"));
+        assert!(rendered.contains("  Peers: 3 comparable, 2 idle, role daemon\n"));
+        assert!(
+            rendered.contains("  Corroboration: shared supervisor true, shared session true\n")
+        );
+        assert!(rendered.contains("  Observed span: 120.0s\n"));
+    }
+
+    #[test]
     fn inspect_explains_observed_and_inferred_evidence_without_a_verdict() {
         let mut found = inspect_finding(
             42,
@@ -1162,6 +1213,7 @@ mod tests {
                 parent_changed_at_ms: Some(1_700_000_000_100),
             }),
             generation: None,
+            worker: None,
         };
         let rendered = render_inspect(
             &suggestions(vec![found]),
@@ -1362,6 +1414,21 @@ mod tests {
             ),
             (RejectionReason::GenerationNotIdle, "generation not idle"),
             (RejectionReason::InsufficientHistory, "insufficient history"),
+        ] {
+            assert_eq!(rejection_reason_text(&reason), text);
+        }
+    }
+
+    #[test]
+    fn explain_names_the_worker_rejection_reasons() {
+        for (reason, text) in [
+            (
+                RejectionReason::RedundancyUncorroborated,
+                "redundancy uncorroborated",
+            ),
+            (RejectionReason::MultipleSessions, "multiple sessions"),
+            (RejectionReason::RoleUnrecognized, "role unrecognized"),
+            (RejectionReason::FamilyUnresolved, "family unresolved"),
         ] {
             assert_eq!(rejection_reason_text(&reason), text);
         }

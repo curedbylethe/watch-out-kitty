@@ -394,9 +394,10 @@ fn parse_reference(value: &str) -> Result<FindingId, String> {
         "detached" => FindingKind::Detached,
         "abandonment" => FindingKind::Abandoned,
         "generation" => FindingKind::ExecutableGeneration,
+        "worker" => FindingKind::DuplicateWorker,
         _ => {
             return Err(
-                "invalid finding reference: kind must be cpu, memory, tree, detached, abandonment or generation"
+                "invalid finding reference: kind must be cpu, memory, tree, detached, abandonment, generation or worker"
                     .to_owned(),
             );
         }
@@ -933,6 +934,7 @@ mod tests {
             FindingKind::Detached,
             FindingKind::Abandoned,
             FindingKind::ExecutableGeneration,
+            FindingKind::DuplicateWorker,
         ] {
             let id = FindingId {
                 pid: 42,
@@ -969,6 +971,21 @@ mod tests {
         };
         assert_eq!(id.kind, FindingKind::ExecutableGeneration);
         assert_eq!(id.reference(), "42-100-generation");
+    }
+
+    #[test]
+    fn worker_reference_is_parsed_and_rendered() {
+        let reference = parse(args(&["inspect", "42-100-worker"])).unwrap();
+        let id = match reference {
+            Command::Inspect { reference } => reference,
+            other => panic!("expected inspect, got {other:?}"),
+        };
+        assert_eq!(id.kind, FindingKind::DuplicateWorker);
+        assert_eq!(id.reference(), "42-100-worker");
+        assert_eq!(
+            parse(args(&["dismiss", "42-100-worker"])),
+            Ok(Command::Dismiss { reference: id })
+        );
     }
 
     #[test]
@@ -1142,6 +1159,7 @@ mod tests {
             FindingKind::Detached,
             FindingKind::Abandoned,
             FindingKind::ExecutableGeneration,
+            FindingKind::DuplicateWorker,
         ] {
             let id = FindingId {
                 pid: 42,
@@ -1200,11 +1218,11 @@ mod tests {
             ),
             (
                 "42-5-disk",
-                "invalid finding reference: kind must be cpu, memory, tree, detached, abandonment or generation",
+                "invalid finding reference: kind must be cpu, memory, tree, detached, abandonment, generation or worker",
             ),
             (
                 "42-5-Memory",
-                "invalid finding reference: kind must be cpu, memory, tree, detached, abandonment or generation",
+                "invalid finding reference: kind must be cpu, memory, tree, detached, abandonment, generation or worker",
             ),
         ];
         for (value, message) in cases {
