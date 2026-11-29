@@ -178,6 +178,7 @@ mod tests {
                 tree: None,
                 abandonment: None,
                 generation: None,
+                worker: None,
             },
         }
     }

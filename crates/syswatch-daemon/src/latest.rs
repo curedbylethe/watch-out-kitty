@@ -385,6 +385,7 @@ mod tests {
                 tree: None,
                 abandonment: None,
                 generation: None,
+                worker: None,
             },
         }
     }
@@ -487,8 +488,8 @@ mod tests {
             outcome: EvaluationOutcome::Rejected(syswatch_core::RejectionReason::NoHistoryRow),
         };
         // Detector-major order, as the sampler produces it: every memory record
-        // is appended before the detached, tree, abandonment and generation
-        // records. A plain prefix of the cap would keep memory records only.
+        // is appended before the detached, tree, abandonment, generation and
+        // worker records. A plain prefix of the cap would keep memory records only.
         let mut records: Vec<EvaluationRecord> =
             (0..=limit as u32).map(|pid| rejected((pid, 1))).collect();
         records.extend((0..=limit as u32).map(|pid| EvaluationRecord {
@@ -505,6 +506,10 @@ mod tests {
         }));
         records.extend((0..=limit as u32).map(|pid| EvaluationRecord {
             kind: FindingKind::ExecutableGeneration,
+            ..rejected((pid, 1))
+        }));
+        records.extend((0..=limit as u32).map(|pid| EvaluationRecord {
+            kind: FindingKind::DuplicateWorker,
             ..rejected((pid, 1))
         }));
         let mut latest = LatestSnapshot::default();

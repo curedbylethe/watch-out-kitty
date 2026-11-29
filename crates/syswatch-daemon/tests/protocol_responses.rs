@@ -190,6 +190,7 @@ fn detached_finding(pid: u32, start_time_secs: u64) -> AdvisoryFinding {
             tree: None,
             abandonment: None,
             generation: None,
+            worker: None,
         },
     }
 }
@@ -234,6 +235,7 @@ fn abandonment_finding(pid: u32, start_time_secs: u64) -> AdvisoryFinding {
                 parent_changed_at_ms: Some(1_700_000_000_100),
             }),
             generation: None,
+            worker: None,
         },
     }
 }

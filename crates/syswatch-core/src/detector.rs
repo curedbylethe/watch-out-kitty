@@ -11,15 +11,15 @@ use crate::eligibility::AncestryOutcome;
 use crate::evaluation::{
     Detector, EvaluationOutcome, EvaluationRecord, EvaluationView, RejectionReason,
 };
-use crate::exe_family::ExeVersion;
+use crate::exe_family::{ExeVersion, ExecutableRole};
 use crate::findings::{
     self, AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, CpuActivity,
     DetachmentCorroborator, DetachmentEvidence, FindingEvidence, FindingId, FindingKind,
-    GenerationEvidence, MemoryActivity, TreeEvidence,
+    GenerationEvidence, MemoryActivity, TreeEvidence, WorkerEvidence, WorkerRole,
 };
 use crate::history::{ProcessHistory, ProcessRecord};
-use crate::provenance::ParentContext;
-use crate::session::TerminalEvidence;
+use crate::provenance::{ParentContext, ProcessProvenance};
+use crate::session::{SessionEvidence, TerminalEvidence};
 use crate::tree;
 
 /// Default minimum memory, in bytes (256 MiB).
@@ -66,6 +66,18 @@ pub const DEFAULT_MIN_GENERATION_SPAN_MS: u64 = 120_000;
 pub const DEFAULT_MAX_GENERATION_IDLE_CPU_PERCENT: f32 = 1.0;
 /// Provisional (Q-04): maximum age of the newest supporting observation, in milliseconds.
 pub const DEFAULT_MAX_GENERATION_STALENESS_MS: u64 = 30_000;
+/// Provisional (Q-04): minimum identities in a duplicate worker group.
+pub const DEFAULT_MIN_WORKER_PEERS: u32 = 3;
+/// Provisional (Q-04): minimum idle identities in a duplicate worker group.
+pub const DEFAULT_MIN_IDLE_WORKER_PEERS: u32 = 2;
+/// Provisional (Q-04): maximum CPU percentage on every retained tick of a worker peer.
+pub const DEFAULT_MAX_WORKER_IDLE_CPU_PERCENT: f32 = 1.0;
+/// Provisional (Q-04): minimum valid idle observations of a worker peer.
+pub const DEFAULT_MIN_WORKER_OBSERVATIONS: usize = 6;
+/// Provisional (Q-04): minimum span of valid idle observations, in milliseconds.
+pub const DEFAULT_MIN_WORKER_SPAN_MS: u64 = 120_000;
+/// Provisional (Q-04): maximum age of the newest supporting observation, in milliseconds.
+pub const DEFAULT_MAX_WORKER_STALENESS_MS: u64 = 30_000;
 
 /// Thresholds for history-only candidate evaluation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -114,6 +126,18 @@ pub struct DetectorConfig {
     pub max_generation_idle_cpu_percent: f32,
     /// Provisional (Q-04): maximum age of the newest supporting observation, in milliseconds.
     pub max_generation_staleness_ms: u64,
+    /// Provisional (Q-04): minimum identities in a duplicate worker group.
+    pub min_worker_peers: u32,
+    /// Provisional (Q-04): minimum idle identities in a duplicate worker group.
+    pub min_idle_worker_peers: u32,
+    /// Provisional (Q-04): maximum CPU percentage on every retained tick of a worker peer.
+    pub max_worker_idle_cpu_percent: f32,
+    /// Provisional (Q-04): minimum valid idle observations of a worker peer.
+    pub min_worker_observations: usize,
+    /// Provisional (Q-04): minimum span of valid idle observations, in milliseconds.
+    pub min_worker_span_ms: u64,
+    /// Provisional (Q-04): maximum age of the newest supporting observation, in milliseconds.
+    pub max_worker_staleness_ms: u64,
 }
 impl Default for DetectorConfig {
     fn default() -> Self {
@@ -140,6 +164,12 @@ impl Default for DetectorConfig {
             min_generation_span_ms: DEFAULT_MIN_GENERATION_SPAN_MS,
             max_generation_idle_cpu_percent: DEFAULT_MAX_GENERATION_IDLE_CPU_PERCENT,
             max_generation_staleness_ms: DEFAULT_MAX_GENERATION_STALENESS_MS,
+            min_worker_peers: DEFAULT_MIN_WORKER_PEERS,
+            min_idle_worker_peers: DEFAULT_MIN_IDLE_WORKER_PEERS,
+            max_worker_idle_cpu_percent: DEFAULT_MAX_WORKER_IDLE_CPU_PERCENT,
+            min_worker_observations: DEFAULT_MIN_WORKER_OBSERVATIONS,
+            min_worker_span_ms: DEFAULT_MIN_WORKER_SPAN_MS,
+            max_worker_staleness_ms: DEFAULT_MAX_WORKER_STALENESS_MS,
         }
     }
 }
@@ -587,6 +617,7 @@ impl Detector for IdleProcessTreeDetector {
                     }),
                     abandonment: None,
                     generation: None,
+                    worker: None,
                 },
             });
             records.push(EvaluationRecord {
@@ -1245,6 +1276,406 @@ impl Detector for ExecutableGenerationDetector {
                 kind: self.kind(),
                 observed_at_ms: Some(last_idle_ms),
                 outcome: EvaluationOutcome::Reported { confidence },
+            });
+        }
+
+        findings::sort(&mut findings);
+        records.sort_by_key(|record| (record.identity, record.kind));
+        (findings, records)
+    }
+}
+
+/// Supervisor bucket used to group comparable background processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum WorkerSupervisor {
+    /// Same-scan resolved parent identity.
+    Parent((u32, u64)),
+    /// Session id, used when the parent is unresolved.
+    Session(i64),
+    /// Process-group id, used when neither parent nor session is available.
+    ProcessGroup(i64),
+}
+
+type WorkerSupervisorContext = (
+    WorkerSupervisor,
+    Option<(u32, u64)>,
+    Option<i64>,
+    Option<i64>,
+);
+
+/// A current-scan identity that can join a duplicate worker group.
+#[derive(Debug, Clone, Copy)]
+struct WorkerCandidate {
+    identity: (u32, u64),
+    first_seen_ms: u64,
+    observed_at_ms: u64,
+    idle_span_ms: u64,
+    parent: Option<(u32, u64)>,
+    session: Option<i64>,
+    pgrp: Option<i64>,
+    interactive: bool,
+    idle: bool,
+}
+
+fn worker_role(role: ExecutableRole) -> WorkerRole {
+    match role {
+        ExecutableRole::Daemon => WorkerRole::Daemon,
+        ExecutableRole::Worker => WorkerRole::Worker,
+        ExecutableRole::Helper => WorkerRole::Helper,
+        ExecutableRole::Spare => WorkerRole::Spare,
+        ExecutableRole::Unknown => WorkerRole::Unknown,
+    }
+}
+
+fn supervisor_bucket(
+    provenance: &ProcessProvenance,
+    session: Option<&SessionEvidence>,
+) -> Option<WorkerSupervisorContext> {
+    let parent = match provenance.parent {
+        ParentContext::Resolved {
+            pid,
+            start_time_secs,
+        } if start_time_secs != 0 => Some((pid, start_time_secs)),
+        _ => None,
+    };
+    let session_id = session.and_then(|evidence| evidence.session);
+    let pgrp_id = session.and_then(|evidence| evidence.pgrp);
+    if let Some(parent) = parent {
+        Some((
+            WorkerSupervisor::Parent(parent),
+            Some(parent),
+            session_id,
+            pgrp_id,
+        ))
+    } else if let Some(session_id) = session_id {
+        Some((
+            WorkerSupervisor::Session(session_id),
+            None,
+            Some(session_id),
+            pgrp_id,
+        ))
+    } else {
+        pgrp_id.map(|pgrp_id| {
+            (
+                WorkerSupervisor::ProcessGroup(pgrp_id),
+                None,
+                None,
+                Some(pgrp_id),
+            )
+        })
+    }
+}
+
+/// The redundant-background-worker advisory detector.
+///
+/// Groups current-scan identities by program, install directory, role, owner and
+/// supervisor bucket. One group is reported only when it holds at least three
+/// members, at least two idle members, no interactive terminal, and a shared
+/// supervisor or session. Redundancy is evidence for review, never proof that a
+/// process can be stopped.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DuplicateWorkerDetector;
+
+impl Detector for DuplicateWorkerDetector {
+    fn kind(&self) -> FindingKind {
+        FindingKind::DuplicateWorker
+    }
+
+    fn evaluate(
+        &self,
+        view: &EvaluationView<'_>,
+        config: &DetectorConfig,
+    ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+        // family_key is the program_key/install_key pair from STAGE-01.
+        type GroupKey = (String, WorkerRole, Option<u32>, WorkerSupervisor);
+
+        let identities: BTreeSet<_> = view.provenance.keys().copied().collect();
+        let mut groups: BTreeMap<GroupKey, Vec<WorkerCandidate>> = BTreeMap::new();
+        let mut rejections: BTreeMap<(u32, u64), (Option<u64>, RejectionReason)> = BTreeMap::new();
+
+        for &identity in &identities {
+            let row = &view.provenance[&identity];
+            let Some(record) = view.history.get(identity) else {
+                rejections.insert(identity, (None, RejectionReason::NoHistoryRow));
+                continue;
+            };
+            let observed_at_ms = record
+                .observations()
+                .iter()
+                .filter(|observation| observation.timestamp_ms <= view.now_ms)
+                .map(|observation| observation.timestamp_ms)
+                .max();
+            if record.disappeared_at_ms.is_some() {
+                rejections.insert(identity, (observed_at_ms, RejectionReason::Disappeared));
+                continue;
+            }
+            if record.start_time_secs == 0 {
+                rejections.insert(
+                    identity,
+                    (observed_at_ms, RejectionReason::UnverifiableIdentity),
+                );
+                continue;
+            }
+            if view.now_ms.saturating_sub(record.last_seen_ms) > config.max_worker_staleness_ms {
+                rejections.insert(
+                    identity,
+                    (observed_at_ms, RejectionReason::StaleObservation),
+                );
+                continue;
+            }
+            let Some(newest_ms) = observed_at_ms else {
+                rejections.insert(
+                    identity,
+                    (None, RejectionReason::MissingOrFutureObservation),
+                );
+                continue;
+            };
+            if view.now_ms.saturating_sub(newest_ms) > config.max_worker_staleness_ms {
+                rejections.insert(
+                    identity,
+                    (Some(newest_ms), RejectionReason::StaleObservation),
+                );
+                continue;
+            }
+            let Some(executable) = record.executable() else {
+                rejections.insert(
+                    identity,
+                    (Some(newest_ms), RejectionReason::RoleUnrecognized),
+                );
+                continue;
+            };
+            let role = worker_role(executable.role);
+            if role == WorkerRole::Unknown {
+                rejections.insert(
+                    identity,
+                    (Some(newest_ms), RejectionReason::RoleUnrecognized),
+                );
+                continue;
+            }
+            let interactive = view
+                .session
+                .get(&identity)
+                .is_some_and(|evidence| evidence.terminal() == TerminalEvidence::Present);
+            let report = advisory::assess(identity, view.provenance, view.session, view.monitor);
+            if report.state != ReportState::Reportable {
+                rejections.insert(
+                    identity,
+                    (
+                        Some(newest_ms),
+                        RejectionReason::NotReportable(report.reasons),
+                    ),
+                );
+                // An interactive member still joins its group so the whole group
+                // can be rejected as intentional concurrent sessions.
+                if !interactive {
+                    continue;
+                }
+            }
+            let Some((bucket, parent, session, pgrp)) =
+                supervisor_bucket(row, view.session.get(&identity))
+            else {
+                rejections.insert(
+                    identity,
+                    (Some(newest_ms), RejectionReason::FamilyUnresolved),
+                );
+                continue;
+            };
+
+            let observations: Vec<_> = record
+                .observations()
+                .iter()
+                .filter(|observation| observation.timestamp_ms <= view.now_ms)
+                .collect();
+            let busy_at = observations
+                .iter()
+                .filter_map(|observation| {
+                    observation
+                        .cpu_usage_percent
+                        .map(|cpu| (observation.timestamp_ms, cpu))
+                })
+                .find(|(_, cpu)| !cpu.is_finite() || *cpu > config.max_worker_idle_cpu_percent)
+                .map(|(at, _)| at);
+            let mut idle = false;
+            let mut idle_span_ms = 0;
+            if let Some(at) = busy_at {
+                rejections.insert(identity, (Some(at), RejectionReason::CpuAboveIdleCeiling));
+            } else {
+                let valid: Vec<_> = observations
+                    .iter()
+                    .filter(|observation| observation.cpu_usage_percent.is_some())
+                    .collect();
+                if valid.len() < config.min_worker_observations {
+                    rejections.insert(
+                        identity,
+                        (Some(newest_ms), RejectionReason::InsufficientHistory),
+                    );
+                } else {
+                    let first_ms = valid
+                        .iter()
+                        .map(|observation| observation.timestamp_ms)
+                        .min()
+                        .expect("valid observations are present");
+                    let last_ms = valid
+                        .iter()
+                        .map(|observation| observation.timestamp_ms)
+                        .max()
+                        .expect("valid observations are present");
+                    idle_span_ms = last_ms.saturating_sub(first_ms);
+                    if idle_span_ms < config.min_worker_span_ms {
+                        rejections.insert(
+                            identity,
+                            (Some(last_ms), RejectionReason::InsufficientHistory),
+                        );
+                    } else {
+                        idle = true;
+                    }
+                }
+            }
+
+            let candidate = WorkerCandidate {
+                identity,
+                first_seen_ms: record.first_seen_ms,
+                observed_at_ms: newest_ms,
+                idle_span_ms,
+                parent,
+                session,
+                pgrp,
+                interactive,
+                idle,
+            };
+            groups
+                .entry((
+                    // family_key already joins program_key and install_key.
+                    executable.family_key.clone(),
+                    role,
+                    row.owner_uid,
+                    bucket,
+                ))
+                .or_default()
+                .push(candidate);
+        }
+
+        let mut findings = Vec::new();
+        let mut reported: BTreeMap<(u32, u64), (u64, Confidence)> = BTreeMap::new();
+        for ((_, role, _, _), members) in &groups {
+            let idle_members: Vec<_> = members.iter().filter(|member| member.idle).collect();
+            let shared_supervisor = members
+                .iter()
+                .all(|member| member.parent == members[0].parent && member.parent.is_some());
+            let session_ids: BTreeSet<_> = members.iter().map(|member| member.session).collect();
+            let pgrp_ids: BTreeSet<_> = members.iter().map(|member| member.pgrp).collect();
+            let shared_session = (session_ids.len() == 1 && !session_ids.contains(&None))
+                || (pgrp_ids.len() == 1 && !pgrp_ids.contains(&None));
+            let group_rejection = if members.iter().any(|member| member.interactive) {
+                Some(RejectionReason::MultipleSessions)
+            } else if members.len() < config.min_worker_peers as usize
+                || idle_members.len() < config.min_idle_worker_peers as usize
+                || !(shared_supervisor || shared_session)
+            {
+                Some(RejectionReason::RedundancyUncorroborated)
+            } else {
+                None
+            };
+            if let Some(reason) = group_rejection {
+                for member in members {
+                    rejections
+                        .entry(member.identity)
+                        .or_insert((Some(member.observed_at_ms), reason.clone()));
+                }
+                continue;
+            }
+
+            // shortcut: the anchor must be idle so the finding describes an idle peer;
+            // it is the earliest first-seen idle identity, not merely the earliest member.
+            let anchor = idle_members
+                .iter()
+                .min_by_key(|member| (member.first_seen_ms, member.identity.0, member.identity.1))
+                .expect("idle members are present");
+            let record = view
+                .history
+                .get(anchor.identity)
+                .expect("candidate came from history");
+            let mut evidence = FindingEvidence::from_record(record);
+            // The first CPU sample is a warm-up, so one missing sample is allowed.
+            let complete_history = evidence.cpu.as_ref().is_some_and(|cpu| {
+                cpu.valid_samples == evidence.sample_count
+                    || (cpu.valid_samples + 1 == evidence.sample_count
+                        && record
+                            .observations()
+                            .front()
+                            .is_some_and(|first| first.cpu_usage_percent.is_none()))
+            });
+            evidence.worker = Some(WorkerEvidence {
+                peer_count: members.len() as u32,
+                idle_peers: idle_members.len() as u32,
+                shared_supervisor,
+                shared_session,
+                role: *role,
+                observed_span_ms: anchor.idle_span_ms,
+            });
+            let report =
+                advisory::assess(anchor.identity, view.provenance, view.session, view.monitor);
+            let mut confidence = if complete_history {
+                Confidence::High
+            } else {
+                Confidence::Medium
+            };
+            if report.reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    ReportReason::MissingSessionEvidence
+                        | ReportReason::AncestryIncomplete
+                        | ReportReason::AncestryCycle
+                        | ReportReason::AncestryTooDeep
+                )
+            }) {
+                confidence = Confidence::Medium;
+            }
+            findings.push(AdvisoryFinding {
+                id: FindingId {
+                    pid: anchor.identity.0,
+                    start_time_secs: anchor.identity.1,
+                    kind: self.kind(),
+                },
+                confidence,
+                observed_at_ms: anchor.observed_at_ms,
+                explanation: format!(
+                    "comparable idle background processes: {} peer{}, {} idle, shared supervisor {}, shared session {}, span {} s; review this group",
+                    members.len(),
+                    if members.len() == 1 { "" } else { "s" },
+                    idle_members.len(),
+                    shared_supervisor,
+                    shared_session,
+                    anchor.idle_span_ms / 1_000,
+                ),
+                evidence,
+            });
+            for member in idle_members {
+                reported.insert(member.identity, (member.observed_at_ms, confidence));
+            }
+        }
+
+        let mut records = Vec::with_capacity(identities.len());
+        for identity in identities {
+            let (observed_at_ms, outcome) = if let Some((at, confidence)) = reported.get(&identity)
+            {
+                (
+                    Some(*at),
+                    EvaluationOutcome::Reported {
+                        confidence: *confidence,
+                    },
+                )
+            } else {
+                let (at, reason) = rejections
+                    .get(&identity)
+                    .expect("every candidate has an outcome");
+                (*at, EvaluationOutcome::Rejected(reason.clone()))
+            };
+            records.push(EvaluationRecord {
+                identity,
+                kind: self.kind(),
+                observed_at_ms,
+                outcome,
             });
         }
 
@@ -3636,6 +4067,7 @@ mod tests {
                     tree: None,
                     abandonment: None,
                     generation: None,
+                    worker: None,
                 },
             };
             let tree = bare();
@@ -3849,7 +4281,6 @@ mod tests {
 
         #[test]
         fn fresh_daemon_and_spare_produce_no_worker_or_generation_finding() {
-            // Worker half of this name arrives with STAGE-04; only generation is checked here.
             let members = [(100, 1_700_000_000), (101, 1_700_000_000)];
             let h = history(&members, &idle_ticks(families()));
             let rows = scan(vec![row(members[0]), row(members[1])]);
@@ -4001,6 +4432,395 @@ mod tests {
                 rejection(&records, young[0]),
                 Some(&RejectionReason::InsufficientHistory)
             );
+        }
+    }
+
+    mod worker_detector {
+        use super::tree_detector::{TIMES, rejection, row, scan, session, snapshot};
+        use super::*;
+        use crate::exe_family::{
+            ExecutableFamily, ExecutableObservation, ExecutableRole, LinkState,
+        };
+        use crate::provenance::ParentContext;
+        use crate::session::SessionEvidence;
+
+        const BASE_MS: u64 = 1_700_000_000_000;
+        const NOW_MS: u64 = BASE_MS + 120_001;
+        const START: u64 = 1_700_000_000 - 3_600;
+        const SUPERVISOR: (u32, u64) = (200, START - 10);
+        const MEMBERS: [(u32, u64); 3] = [(100, START), (101, START), (102, START)];
+
+        fn family_with_version(
+            version: &str,
+            role: ExecutableRole,
+            install: &str,
+        ) -> ExecutableFamily {
+            ExecutableFamily {
+                program_key: "claude".into(),
+                install_key: Some(install.into()),
+                version: Some(ExeVersion(version.into())),
+                role,
+                link_state: LinkState::Direct,
+            }
+        }
+
+        fn family(role: ExecutableRole, install: &str) -> ExecutableFamily {
+            ExecutableFamily {
+                version: None,
+                ..family_with_version("0.0.0", role, install)
+            }
+        }
+
+        fn parent_of(identity: (u32, u64)) -> ParentContext {
+            ParentContext::Resolved {
+                pid: identity.0,
+                start_time_secs: identity.1,
+            }
+        }
+
+        fn history(
+            members: &[(u32, u64)],
+            families: &[ExecutableFamily],
+            busy: &[usize],
+        ) -> ProcessHistory {
+            let mut h = ProcessHistory::new();
+            for offset in TIMES {
+                let time = BASE_MS + offset;
+                let processes: Vec<_> = members
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &identity)| {
+                        let cpu = if busy.contains(&index) { 5.0 } else { 0.1 };
+                        snapshot(identity, cpu, 20)
+                    })
+                    .collect();
+                h.record_scan(time, &processes);
+                let observations: BTreeMap<_, _> = members
+                    .iter()
+                    .zip(families)
+                    .map(|(&identity, family)| {
+                        (
+                            identity,
+                            ExecutableObservation {
+                                family: family.clone(),
+                                missing: false,
+                                replaced: false,
+                            },
+                        )
+                    })
+                    .collect();
+                h.observe_executables(time, &observations);
+            }
+            h
+        }
+
+        fn rows(
+            members: &[(u32, u64)],
+            owners: &[u32],
+            parent: ParentContext,
+        ) -> BTreeMap<(u32, u64), ProcessProvenance> {
+            scan(
+                members
+                    .iter()
+                    .zip(owners)
+                    .map(|(&identity, &owner)| {
+                        row(identity.0, identity.1, owner, parent.clone(), "claude")
+                    })
+                    .collect(),
+            )
+        }
+
+        fn sessions(
+            members: &[(u32, u64)],
+            session_ids: &[Option<i64>],
+            ttys: &[Option<i64>],
+        ) -> BTreeMap<(u32, u64), SessionEvidence> {
+            session(
+                members
+                    .iter()
+                    .zip(session_ids)
+                    .zip(ttys)
+                    .map(|((&identity, &session_id), &tty)| SessionEvidence {
+                        pid: identity.0,
+                        start_time_secs: identity.1,
+                        pgrp: session_id,
+                        session: session_id,
+                        tty,
+                        tpgid: session_id,
+                    })
+                    .collect(),
+            )
+        }
+
+        fn evaluate_worker(
+            h: &ProcessHistory,
+            rows: &BTreeMap<(u32, u64), ProcessProvenance>,
+            s: &BTreeMap<(u32, u64), SessionEvidence>,
+        ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+            let view = EvaluationView {
+                history: h,
+                provenance: rows,
+                session: s,
+                monitor: None,
+                now_ms: NOW_MS,
+            };
+            DuplicateWorkerDetector.evaluate(&view, &DetectorConfig::default())
+        }
+
+        type Fixture = (
+            ProcessHistory,
+            BTreeMap<(u32, u64), ProcessProvenance>,
+            BTreeMap<(u32, u64), SessionEvidence>,
+        );
+
+        fn fixture() -> Fixture {
+            let families: Vec<_> = MEMBERS
+                .iter()
+                .map(|_| family(ExecutableRole::Daemon, "apps"))
+                .collect();
+            (
+                history(&MEMBERS, &families, &[]),
+                rows(&MEMBERS, &[501; 3], parent_of(SUPERVISOR)),
+                sessions(&MEMBERS, &[Some(1); 3], &[Some(0); 3]),
+            )
+        }
+
+        #[test]
+        fn three_idle_peers_under_one_supervisor_are_reported() {
+            let (h, rows, s) = fixture();
+            let (findings, records) = evaluate_worker(&h, &rows, &s);
+
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let finding = &findings[0];
+            assert_eq!(finding.id.identity(), MEMBERS[0]);
+            assert_eq!(finding.id.kind, FindingKind::DuplicateWorker);
+            let worker = finding.evidence.worker.as_ref().unwrap();
+            assert_eq!(worker.peer_count, 3);
+            assert_eq!(worker.idle_peers, 3);
+            assert!(worker.shared_supervisor);
+            assert!(worker.shared_session);
+            assert_eq!(worker.role, WorkerRole::Daemon);
+            assert_eq!(worker.observed_span_ms, 120_000);
+            assert!(finding.explanation.contains("3 peers"));
+            for forbidden in ["claude", "pid ", "apps", "--flag"] {
+                assert!(!finding.explanation.contains(forbidden), "{forbidden}");
+            }
+            assert_eq!(records.len(), 3);
+            assert!(
+                records
+                    .iter()
+                    .all(|record| matches!(record.outcome, EvaluationOutcome::Reported { .. }))
+            );
+        }
+
+        #[test]
+        fn daemon_and_one_spare_are_not_reported() {
+            let members = [MEMBERS[0], MEMBERS[1]];
+            let families: Vec<_> = members
+                .iter()
+                .map(|_| family(ExecutableRole::Daemon, "apps"))
+                .collect();
+            let h = history(&members, &families, &[]);
+            let rows = rows(&members, &[501; 2], parent_of(SUPERVISOR));
+            let s = sessions(&members, &[Some(1); 2], &[Some(0); 2]);
+            let (findings, records) = evaluate_worker(&h, &rows, &s);
+
+            assert!(findings.is_empty(), "{findings:?}");
+            for &identity in &members {
+                assert_eq!(
+                    rejection(&records, identity),
+                    Some(&RejectionReason::RedundancyUncorroborated)
+                );
+            }
+        }
+
+        #[test]
+        fn two_idle_peers_and_one_busy_are_reported() {
+            let families: Vec<_> = MEMBERS
+                .iter()
+                .map(|_| family(ExecutableRole::Daemon, "apps"))
+                .collect();
+            let h = history(&MEMBERS, &families, &[2]);
+            let rows = rows(&MEMBERS, &[501; 3], parent_of(SUPERVISOR));
+            let s = sessions(&MEMBERS, &[Some(1); 3], &[Some(0); 3]);
+            let (findings, records) = evaluate_worker(&h, &rows, &s);
+
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].id.identity(), MEMBERS[0]);
+            let worker = findings[0].evidence.worker.as_ref().unwrap();
+            assert_eq!(worker.peer_count, 3);
+            assert_eq!(worker.idle_peers, 2);
+            assert_eq!(
+                rejection(&records, MEMBERS[2]),
+                Some(&RejectionReason::CpuAboveIdleCeiling)
+            );
+        }
+
+        #[test]
+        fn one_idle_peer_is_not_reported() {
+            let families: Vec<_> = MEMBERS
+                .iter()
+                .map(|_| family(ExecutableRole::Daemon, "apps"))
+                .collect();
+            let h = history(&MEMBERS, &families, &[1, 2]);
+            let rows = rows(&MEMBERS, &[501; 3], parent_of(SUPERVISOR));
+            let s = sessions(&MEMBERS, &[Some(1); 3], &[Some(0); 3]);
+            let (findings, records) = evaluate_worker(&h, &rows, &s);
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, MEMBERS[0]),
+                Some(&RejectionReason::RedundancyUncorroborated)
+            );
+        }
+
+        #[test]
+        fn same_program_in_different_install_directories_is_not_one_group() {
+            let families = vec![
+                family(ExecutableRole::Daemon, "apps"),
+                family(ExecutableRole::Daemon, "apps"),
+                family(ExecutableRole::Daemon, "other"),
+            ];
+            let h = history(&MEMBERS, &families, &[]);
+            let rows = rows(&MEMBERS, &[501; 3], parent_of(SUPERVISOR));
+            let s = sessions(&MEMBERS, &[Some(1); 3], &[Some(0); 3]);
+            let (findings, records) = evaluate_worker(&h, &rows, &s);
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(records.len(), 3);
+            assert!(records.iter().all(|record| matches!(
+                record.outcome,
+                EvaluationOutcome::Rejected(RejectionReason::RedundancyUncorroborated)
+            )));
+        }
+
+        #[test]
+        fn different_owner_uid_is_not_one_group() {
+            let families: Vec<_> = MEMBERS
+                .iter()
+                .map(|_| family(ExecutableRole::Daemon, "apps"))
+                .collect();
+            let h = history(&MEMBERS, &families, &[]);
+            let rows = rows(&MEMBERS, &[501, 501, 502], parent_of(SUPERVISOR));
+            let s = sessions(&MEMBERS, &[Some(1); 3], &[Some(0); 3]);
+            let (findings, records) = evaluate_worker(&h, &rows, &s);
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, MEMBERS[2]),
+                Some(&RejectionReason::RedundancyUncorroborated)
+            );
+        }
+
+        #[test]
+        fn distinct_sessions_are_treated_as_intentional() {
+            let families: Vec<_> = MEMBERS
+                .iter()
+                .map(|_| family(ExecutableRole::Daemon, "apps"))
+                .collect();
+            let h = history(&MEMBERS, &families, &[]);
+            let rows = rows(&MEMBERS, &[501; 3], parent_of(SUPERVISOR));
+            let s = sessions(
+                &MEMBERS,
+                &[Some(1), Some(2), Some(3)],
+                &[Some(0), Some(0), Some(3)],
+            );
+            let (findings, records) = evaluate_worker(&h, &rows, &s);
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, MEMBERS[0]),
+                Some(&RejectionReason::MultipleSessions)
+            );
+            assert!(matches!(
+                rejection(&records, MEMBERS[2]),
+                Some(RejectionReason::NotReportable(_))
+            ));
+        }
+
+        #[test]
+        fn missing_supervisor_is_rejected() {
+            let members = [MEMBERS[0]];
+            let families = vec![family(ExecutableRole::Daemon, "apps")];
+            let h = history(&members, &families, &[]);
+            let rows = rows(&members, &[501], ParentContext::NoParent);
+            let s = sessions(&members, &[None], &[Some(0)]);
+            let (findings, records) = evaluate_worker(&h, &rows, &s);
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, members[0]),
+                Some(&RejectionReason::FamilyUnresolved)
+            );
+        }
+
+        #[test]
+        fn unknown_role_is_rejected() {
+            let families: Vec<_> = MEMBERS
+                .iter()
+                .map(|_| family(ExecutableRole::Unknown, "apps"))
+                .collect();
+            let h = history(&MEMBERS, &families, &[]);
+            let rows = rows(&MEMBERS, &[501; 3], parent_of(SUPERVISOR));
+            let s = sessions(&MEMBERS, &[Some(1); 3], &[Some(0); 3]);
+            let (findings, records) = evaluate_worker(&h, &rows, &s);
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(records.len(), 3);
+            assert!(records.iter().all(|record| matches!(
+                record.outcome,
+                EvaluationOutcome::Rejected(RejectionReason::RoleUnrecognized)
+            )));
+        }
+
+        #[test]
+        fn pid_reuse_does_not_join_an_existing_group() {
+            let reused = (100, START + 1);
+            let mut members = MEMBERS.to_vec();
+            members.push(reused);
+            let families: Vec<_> = members
+                .iter()
+                .map(|_| family(ExecutableRole::Daemon, "apps"))
+                .collect();
+            let h = history(&members, &families, &[]);
+            let rows = rows(&MEMBERS, &[501; 3], parent_of(SUPERVISOR));
+            let s = sessions(&MEMBERS, &[Some(1); 3], &[Some(0); 3]);
+            let (findings, records) = evaluate_worker(&h, &rows, &s);
+
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].id.identity(), MEMBERS[0]);
+            assert!(records.iter().all(|record| record.identity != reused));
+        }
+
+        #[test]
+        fn fresh_daemon_and_spare_produce_no_worker_or_generation_finding() {
+            // Worker half of the STAGE-03 negative case; both kinds are checked.
+            let members = [(100, 1_700_000_000), (101, 1_700_000_000)];
+            let families = vec![
+                family_with_version("2.1.330", ExecutableRole::Daemon, "apps"),
+                family_with_version("2.1.332", ExecutableRole::Daemon, "apps"),
+            ];
+            let h = history(&members, &families, &[]);
+            let rows = rows(&members, &[501; 2], parent_of(SUPERVISOR));
+            let s = sessions(&members, &[Some(1); 2], &[Some(0); 2]);
+            let view = EvaluationView {
+                history: &h,
+                provenance: &rows,
+                session: &s,
+                monitor: None,
+                now_ms: NOW_MS,
+            };
+            let (generation_findings, _) =
+                ExecutableGenerationDetector.evaluate(&view, &DetectorConfig::default());
+            let (worker_findings, _) = evaluate_worker(&h, &rows, &s);
+
+            assert!(generation_findings.is_empty(), "{generation_findings:?}");
+            assert!(worker_findings.is_empty(), "{worker_findings:?}");
+        }
+
+        #[test]
+        fn worker_kind_is_not_action_eligible() {
+            assert!(!FindingKind::DuplicateWorker.action_eligible());
         }
     }
 }
