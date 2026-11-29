@@ -69,7 +69,7 @@ The suite cannot reach a real Kitty window. Run these checks in order, in a macO
 
     ```sh
     cat > "${TMPDIR:-/tmp}/syswatch-parent.py" <<'EOF'
-    import os, subprocess, time
+    import subprocess, time
     subprocess.Popen(["python3", "-c", "import time; time.sleep(7200)"], start_new_session=True)
     time.sleep(30)
     EOF
