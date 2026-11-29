@@ -484,9 +484,8 @@ mod tests {
         // Detector-major order, as the sampler produces it: every memory record
         // is appended before the first detached record. A plain prefix of the
         // cap would keep memory records only for the later identities.
-        let mut records: Vec<EvaluationRecord> = (0..=limit as u32)
-            .map(|pid| rejected((pid, 1)))
-            .collect();
+        let mut records: Vec<EvaluationRecord> =
+            (0..=limit as u32).map(|pid| rejected((pid, 1))).collect();
         records.extend((0..=limit as u32).map(|pid| EvaluationRecord {
             kind: FindingKind::Detached,
             ..rejected((pid, 1))

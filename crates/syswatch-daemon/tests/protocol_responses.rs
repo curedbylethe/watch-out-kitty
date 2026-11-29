@@ -340,10 +340,7 @@ fn detached_finding_is_served_and_cannot_authorize_a_signal() {
         suggestions.contains("\"kind\":\"detached\""),
         "{suggestions}"
     );
-    assert!(
-        suggestions.contains("\"run_scans\":12"),
-        "{suggestions}"
-    );
+    assert!(suggestions.contains("\"run_scans\":12"), "{suggestions}");
 
     let finding_line = line(RequestCommand::ClosePreview, Some(finding.id), None, None);
     let preview = request(&socket, &finding_line).unwrap();

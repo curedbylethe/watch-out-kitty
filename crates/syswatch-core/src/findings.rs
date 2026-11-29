@@ -386,9 +386,9 @@ mod tests {
             corroborator: DetachmentCorroborator::AncestryChain,
         });
         let serialized = serde_json::to_string(&with_detachment).unwrap();
-        assert!(serialized.contains(
-            r#""detachment":{"run_scans":61,"corroborator":"ancestry_chain"}"#
-        ));
+        assert!(
+            serialized.contains(r#""detachment":{"run_scans":61,"corroborator":"ancestry_chain"}"#)
+        );
         assert_eq!(
             serde_json::from_str::<AdvisoryFinding>(&serialized).unwrap(),
             with_detachment
