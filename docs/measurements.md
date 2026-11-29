@@ -54,10 +54,12 @@ usage at or below 1.0% across at least six valid samples spanning at least
 120 seconds. The latest supporting observation must be no more than 30 seconds
 old. At the default 5-second interval, the 64-observation cap permits about
 315 seconds of retained evidence. The detector reports the observed span.
-The detached-context detector requires a `Detached` attachment verdict on at
-least 12 consecutive scans fewer than two process intervals apart (so scheduler
-jitter counts but a missed tick does not), spanning at least 300 seconds. One
-corroborator must accompany the run:
+The detached-context detector requires a `NonInteractiveWrapper` attachment
+verdict on at least 12 consecutive scans fewer than two process intervals apart
+(so scheduler jitter counts but a missed tick does not), spanning at least 300
+seconds. A plain `Detached` chain with no shell anywhere is a normal launchd
+agent and is rejected as `NoShellWrapper`. One corroborator must accompany the
+run:
 sampled CPU above the 1% idle ceiling, sampled memory at or above the 256 MiB
 floor, or at least 3 validated ancestry links that reach the root without a
 controlling terminal. Confidence is `High` only for the ancestry-chain
@@ -101,8 +103,9 @@ time is unverifiable and is never reported.
 Attachment evidence yields one of four verdicts. `Interactive` means a
 controlling terminal was observed on the process or a validated ancestor.
 `NonInteractiveWrapper` means a shell label was validated in the ancestry
-without a controlling terminal. `Detached` means a controlling terminal was
-positively absent across a validated chain that reaches the root.
+without a controlling terminal, with complete evidence: every terminal read is
+absent and the chain reaches the root. `Detached` means a controlling terminal
+was positively absent across a validated chain that reaches the root.
 `Unknown(gap)` names the evidence that prevents a stronger verdict. A parent
 relationship is trusted only when the parent's start time comes from the same
 scan. On macOS the collector reads process group, controlling terminal device

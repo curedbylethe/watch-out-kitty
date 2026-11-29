@@ -55,6 +55,8 @@ pub enum RejectionReason {
     CpuAboveIdleCeiling,
     /// The scan's attachment verdict was not detached.
     AttachmentNotDetached,
+    /// Attachment is detached but no interactive shell marks it suspicious.
+    NoShellWrapper,
     /// Attachment evidence was insufficient; the named gap prevents a verdict.
     AttachmentUnknown(AttachmentGap),
     /// Fewer consecutive scans than the configured detached-run minimum.

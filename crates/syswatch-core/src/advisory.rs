@@ -250,6 +250,10 @@ pub fn assess(
     };
     let verdict = if interactive_self || interactive_ancestor {
         AttachmentVerdict::Interactive
+    } else if let Some(gap) = gap {
+        // A gap makes the wrapper verdict ambiguous: it must mean complete
+        // evidence with no terminal anywhere.
+        AttachmentVerdict::Unknown(gap)
     } else if terminal_ancestor.is_some() {
         AttachmentVerdict::NonInteractiveWrapper
     } else if own_terminal == TerminalEvidence::Absent
@@ -260,7 +264,7 @@ pub fn assess(
     {
         AttachmentVerdict::Detached
     } else {
-        AttachmentVerdict::Unknown(gap.unwrap_or(AttachmentGap::MissingSessionEvidence))
+        AttachmentVerdict::Unknown(AttachmentGap::MissingSessionEvidence)
     };
 
     let mut reasons = Vec::new();
