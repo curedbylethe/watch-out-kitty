@@ -77,17 +77,20 @@ pub struct TreeCoverage {
 /// Joins retained observations of the current member set on `timestamp_ms`.
 ///
 /// The window starts at the newest member's first scan and ends before the
-/// earliest member exit. Identities absent from history are not covered.
+/// earliest member exit. Any member absent from history makes coverage incomplete.
 /// Returns `None` when fewer than two stable ticks survive.
 pub fn coverage(
     history: &ProcessHistory,
     members: &[(u32, u64)],
     now_ms: u64,
 ) -> Option<TreeCoverage> {
-    let records: BTreeMap<(u32, u64), &ProcessRecord> = members
-        .iter()
-        .filter_map(|&identity| Some((identity, history.get(identity)?)))
-        .collect();
+    let mut records: BTreeMap<(u32, u64), &ProcessRecord> = BTreeMap::new();
+    for &identity in members {
+        let Some(record) = history.get(identity) else {
+            return None;
+        };
+        records.insert(identity, record);
+    }
     let anchor = records
         .iter()
         .max_by(|(_, a), (_, b)| a.observations().len().cmp(&b.observations().len()))?;
@@ -113,12 +116,11 @@ pub fn coverage(
 
     let mut ticks = Vec::new();
     let mut valid_cpu_ticks = 0;
-    for observation in records[&anchor_id]
-        .observations()
-        .iter()
-        .filter(|observation| observation.timestamp_ms <= now_ms)
+    for timestamp_ms in samples[&anchor_id]
+        .keys()
+        .copied()
+        .filter(|&timestamp_ms| timestamp_ms <= now_ms)
     {
-        let timestamp_ms = observation.timestamp_ms;
         if timestamp_ms < join_ms || exit_ms.is_some_and(|end| timestamp_ms >= end) {
             continue;
         }
@@ -642,6 +644,34 @@ mod tests {
         assert_eq!(covered.latest_ms, 72_001);
         assert_eq!(covered.span_ms, 72_001);
         assert_eq!(covered.valid_cpu_ticks, 4);
+    }
+
+    #[test]
+    fn absent_member_history_makes_coverage_incomplete() {
+        let members = vec![(10, 1), (11, 1), (12, 1)];
+        let mut history = ProcessHistory::new();
+        for &time in &COVERAGE_TIMES {
+            record(&mut history, time, &[10, 11], 0.5, 100);
+        }
+
+        assert!(coverage(&history, &members, 120_001).is_none());
+    }
+
+    #[test]
+    fn non_monotonic_timestamps_yield_sorted_deduplicated_ticks() {
+        let members = vec![(10, 1), (11, 1)];
+        let mut history = ProcessHistory::new();
+        record(&mut history, 0, &[10, 11], 0.5, 100);
+        record(&mut history, 120_000, &[10, 11], 2.0, 100);
+        record(&mut history, 60_000, &[10, 11], 1.0, 100);
+
+        let covered = coverage(&history, &members, 120_000).expect("stable coverage");
+        let times: Vec<_> = covered.ticks.iter().map(|tick| tick.timestamp_ms).collect();
+        assert_eq!(times, vec![0, 60_000, 120_000]);
+        assert_eq!(covered.ticks.len(), 3);
+        assert_eq!(covered.latest_ms, 120_000);
+        assert_eq!(covered.span_ms, 120_000);
+        assert_eq!(covered.valid_cpu_ticks, 2);
     }
 
     #[test]
