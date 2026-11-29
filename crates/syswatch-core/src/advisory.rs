@@ -23,6 +23,16 @@ use crate::eligibility::{
 use crate::provenance::ProcessProvenance;
 use crate::session::{SessionEvidence, TerminalEvidence};
 
+/// Shell labels that make a terminal-less chain a wrapper. Terminal emulators
+/// and multiplexers such as `tmux` are terminal labels, not shells.
+const SHELL_PROGRAMS: &[&str] = &["zsh", "bash", "fish", "sh", "dash"];
+
+fn is_shell_program(program: &str) -> bool {
+    SHELL_PROGRAMS
+        .iter()
+        .any(|known| program.trim_start_matches('-').eq_ignore_ascii_case(known))
+}
+
 /// How a process appears to be attached to a terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachmentVerdict {
@@ -234,6 +244,13 @@ pub fn assess(
         })
     });
 
+    let shell_ancestor = ancestors.iter().any(|ancestor| {
+        provenance
+            .get(ancestor)
+            .and_then(|row| row.program.as_deref())
+            .is_some_and(is_shell_program)
+    });
+
     let gap = if own_terminal == TerminalEvidence::Unknown
         || ancestor_terminals.contains(&TerminalEvidence::Unknown)
     {
@@ -254,7 +271,7 @@ pub fn assess(
         // A gap makes the wrapper verdict ambiguous: it must mean complete
         // evidence with no terminal anywhere.
         AttachmentVerdict::Unknown(gap)
-    } else if terminal_ancestor.is_some() {
+    } else if shell_ancestor {
         AttachmentVerdict::NonInteractiveWrapper
     } else if own_terminal == TerminalEvidence::Absent
         && ancestor_terminals
@@ -494,6 +511,29 @@ mod tests {
         let server = assess((2, 1), &rows, &session, None);
         assert_eq!(server.state, ReportState::Reportable);
         assert_eq!(server.attachment.verdict, AttachmentVerdict::Detached);
+    }
+
+    #[test]
+    fn terminal_and_multiplexer_labels_without_a_shell_are_not_wrappers() {
+        for label in ["tmux", "kitty", "screen"] {
+            let rows = vec![
+                process(1, 1, ParentContext::NoParent, None, Some(0)),
+                process(2, 1, resolved(1, 1), Some(label), Some(501)),
+                process(3, 1, resolved(2, 1), Some("worker"), Some(501)),
+            ];
+            let session = evidence(vec![
+                session(1, 1, Some(0)),
+                session(2, 1, Some(0)),
+                session(3, 1, Some(0)),
+            ]);
+            let report = assess((3, 1), &scan(rows), &session, None);
+            assert_eq!(report.state, ReportState::Reportable, "{label}");
+            assert_eq!(
+                report.attachment.verdict,
+                AttachmentVerdict::Detached,
+                "{label}"
+            );
+        }
     }
 
     #[test]
