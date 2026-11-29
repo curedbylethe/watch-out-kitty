@@ -125,7 +125,8 @@ evidence; a process whose chain does not fit is not read and stays unknown.
 Once the observation window is ready, each process tick produces one
 evaluation record per process per detector, with a named outcome. The daemon
 caches at most two records per process, 2048 at the default process limit, for
-that tick. The records never cross the socket as raw session evidence: `wok
+that tick, and keeps no uncapped copy. Records are kept in identity order, so an
+identity beyond the bound explains as not evaluated. The records never cross the socket as raw session evidence: `wok
 explain` serves typed reasons, verdicts and detector outcomes from the cached
 tick only, resolves a PID against that tick, and reports an unobserved PID as
 `not_observed`. An explanation is evidence only; it never authorizes a process

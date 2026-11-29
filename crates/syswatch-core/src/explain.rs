@@ -93,8 +93,10 @@ pub struct Explanation {
     /// assessment for the query, as for a query that did not resolve to one
     /// process.
     pub report: Option<ReportVerdict>,
-    /// One entry per detector, sorted by finding kind.
-    pub evaluations: Vec<DetectorEvaluation>,
+    /// One entry per detector, sorted by finding kind. `None` when the tick
+    /// holds no record for the query: it did not resolve, or the identity fell
+    /// beyond the stored record bound and was not evaluated.
+    pub evaluations: Option<Vec<DetectorEvaluation>>,
     /// One entry per reported finding for the resolved identity, sorted by
     /// finding kind. Empty when no finding was reported.
     pub dispositions: Vec<Disposition>,

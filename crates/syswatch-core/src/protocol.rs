@@ -996,12 +996,12 @@ mod tests {
                 state: ReportState::Reportable,
                 reasons: vec![],
             }),
-            evaluations: vec![DetectorEvaluation {
+            evaluations: Some(vec![DetectorEvaluation {
                 kind: crate::FindingKind::Memory,
                 outcome: EvaluationOutcome::Reported {
                     confidence: crate::Confidence::Medium,
                 },
-            }],
+            }]),
             dispositions: vec![Disposition::Served {
                 reference: "42-5-memory".into(),
             }],
