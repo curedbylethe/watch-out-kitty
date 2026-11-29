@@ -68,6 +68,21 @@ mod tests {
     }
 
     #[test]
+    fn missing_parent_does_not_record_transition() {
+        let mut history = ProcessHistory::new();
+        let mut worker = process(7, 10, "worker", 0.0, 20);
+        history.record_scan(100, &[worker.clone()]);
+        worker.parent_pid = None;
+        history.record_scan(200, &[worker.clone()]);
+        worker.parent_pid = Some(1);
+        history.record_scan(300, &[worker]);
+        assert_eq!(
+            history.get((7, 10)).unwrap().parent_transition(),
+            (None, None)
+        );
+    }
+
+    #[test]
     fn parent_change_is_recorded_with_the_tick_that_observed_it() {
         let mut history = ProcessHistory::new();
         let mut first = process(7, 10, "worker", 1.0, 20);
@@ -616,6 +631,7 @@ impl ProcessHistory {
                 .filter(|child| {
                     !created_this_scan.contains(&identity)
                         && child.parent_pid.is_some()
+                        && process.parent_pid.is_some()
                         && child.parent_pid != process.parent_pid
                 })
                 .and_then(|child| {
@@ -662,6 +678,7 @@ impl ProcessHistory {
                     record.name.clone_from(&process.name);
                     if !created_this_scan.contains(&identity)
                         && record.parent_pid.is_some()
+                        && process.parent_pid.is_some()
                         && record.parent_pid != process.parent_pid
                     {
                         record.previous_parent_pid = record.parent_pid;
