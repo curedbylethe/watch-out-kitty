@@ -605,6 +605,14 @@ impl Detector for IdleAbandonmentDetector {
             .into_iter()
             .collect();
         let forest = tree::build_forest(view.provenance, view.session, view.monitor);
+        let active_ancestors: BTreeSet<_> = view
+            .session
+            .iter()
+            .filter(|(_, evidence)| evidence.terminal() == TerminalEvidence::Present)
+            .flat_map(|(&member, _)| {
+                std::iter::once(member).chain(tree::full_ancestry(view.provenance, member))
+            })
+            .collect();
         let identities: BTreeSet<_> = view
             .history
             .iter()
@@ -713,11 +721,7 @@ impl Detector for IdleAbandonmentDetector {
             }
             let active = report.attachment.verdict == AttachmentVerdict::Interactive
                 || report.attachment.terminal == TerminalEvidence::Present
-                || view.session.iter().any(|(member, evidence)| {
-                    evidence.terminal() == TerminalEvidence::Present
-                        && (*member == identity
-                            || tree::full_ancestry(view.provenance, *member).contains(&identity))
-                });
+                || active_ancestors.contains(&identity);
             if active {
                 records.push(reject(RejectionReason::ActiveContext, Some(newest_ms)));
                 continue;
