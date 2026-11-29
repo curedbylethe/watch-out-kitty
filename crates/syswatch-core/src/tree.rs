@@ -254,6 +254,17 @@ pub fn suppress_overlaps(
         }
     }
 
+    let surviving_tree_ids: BTreeSet<_> = tree_ids
+        .keys()
+        .copied()
+        .filter(|identity| {
+            !abandonment_ids.contains_key(identity)
+                && !full_ancestry(provenance, *identity)
+                    .iter()
+                    .any(|ancestor| abandonment_ids.contains_key(ancestor))
+        })
+        .collect();
+
     let mut decisions = Vec::new();
     findings.retain(|finding| match finding.id.kind {
         FindingKind::MemoryTree => {
@@ -299,10 +310,10 @@ pub fn suppress_overlaps(
         }
         FindingKind::Memory => {
             let identity = finding.id.identity();
-            !tree_ids.contains_key(&identity)
+            !surviving_tree_ids.contains(&identity)
                 && !full_ancestry(provenance, identity)
                     .iter()
-                    .any(|ancestor| tree_ids.contains_key(ancestor))
+                    .any(|ancestor| surviving_tree_ids.contains(ancestor))
         }
         _ => true,
     });
@@ -1177,6 +1188,16 @@ mod tests {
 
         fn ids(findings: &[AdvisoryFinding]) -> Vec<FindingId> {
             findings.iter().map(|finding| finding.id).collect()
+        }
+
+        #[test]
+        fn abandoned_tree_does_not_hide_actionable_memory() {
+            let abandoned = finding(10, 1, FindingKind::Abandoned);
+            let tree = finding(10, 1, FindingKind::MemoryTree);
+            let memory = finding(20, 1, FindingKind::Memory);
+            let mut findings = vec![abandoned.clone(), tree, memory.clone()];
+            suppress_overlaps(&mut findings, &fixture_scan());
+            assert!(ids(&findings).contains(&memory.id));
         }
 
         #[test]
