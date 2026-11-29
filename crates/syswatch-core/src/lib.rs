@@ -63,8 +63,8 @@ pub use protocol::UpdateNotice;
 pub use session::{SessionEvidence, TerminalEvidence};
 pub use snapshot::{AggregateSnapshot, MemorySnapshot, ProcessSnapshot, SystemSnapshot};
 pub use tree::{
-    TreeCoverage, TreeForest, TreeMembers, TreeTick, ancestry, build_forest, coverage,
-    select_roots, traverse,
+    OverlapDecision, TreeCoverage, TreeForest, TreeMembers, TreeTick, ancestry, build_forest,
+    coverage, select_roots, suppress_overlaps, traverse,
 };
 pub use update::{
     CommandRunner, CurlRunner, Release, StatePathError, UPDATE_FEED_URL, Version, check, disabled,

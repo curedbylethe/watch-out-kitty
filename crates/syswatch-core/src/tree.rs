@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::eligibility::{MAX_ANCESTRY_DEPTH, SYSTEM_UID_THRESHOLD, is_terminal_program};
+use crate::findings::{AdvisoryFinding, FindingId, FindingKind, sort};
 use crate::history::{ProcessHistory, ProcessObservation, ProcessRecord};
 use crate::provenance::{ParentContext, ProcessProvenance};
 use crate::session::{SessionEvidence, TerminalEvidence};
@@ -202,6 +203,60 @@ pub fn ancestry(
         current = parent;
     }
     ancestors
+}
+
+/// A nested tree finding removed in favour of its outermost reported root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlapDecision {
+    pub removed: FindingId,
+    pub kept: FindingId,
+}
+
+/// Drops nested tree findings and individual findings covered by a reported tree.
+///
+/// Reported roots are the `MemoryTree` identities present on entry. Ancestry is
+/// walked over validated edges only; every other kind passes through unchanged.
+pub fn suppress_overlaps(
+    findings: &mut Vec<AdvisoryFinding>,
+    provenance: &BTreeMap<(u32, u64), ProcessProvenance>,
+) -> Vec<OverlapDecision> {
+    let mut tree_ids: BTreeMap<(u32, u64), FindingId> = BTreeMap::new();
+    for finding in findings.iter() {
+        if finding.id.kind == FindingKind::MemoryTree {
+            tree_ids.insert(finding.id.identity(), finding.id);
+        }
+    }
+
+    let mut decisions = Vec::new();
+    findings.retain(|finding| match finding.id.kind {
+        FindingKind::MemoryTree => {
+            // Nearest-first ancestry reversed: the outermost reported root wins.
+            match ancestry(provenance, finding.id.identity())
+                .iter()
+                .rev()
+                .find_map(|ancestor| tree_ids.get(ancestor).copied())
+            {
+                Some(kept) => {
+                    decisions.push(OverlapDecision {
+                        removed: finding.id,
+                        kept,
+                    });
+                    false
+                }
+                None => true,
+            }
+        }
+        FindingKind::Memory => {
+            let identity = finding.id.identity();
+            !tree_ids.contains_key(&identity)
+                && !ancestry(provenance, identity)
+                    .iter()
+                    .any(|ancestor| tree_ids.contains_key(ancestor))
+        }
+        _ => true,
+    });
+    sort(findings);
+    decisions
 }
 
 /// Builds the children index once from one scan's validated parent edges.
@@ -869,5 +924,183 @@ mod tests {
             .expect("root in forest");
         assert_eq!(members.member_count, 1000);
         assert_eq!(members.identities.len(), 1000);
+    }
+
+    mod suppress_overlaps_tests {
+        use super::*;
+        use crate::findings::{Confidence, FindingEvidence};
+
+        fn finding(pid: u32, start: u64, kind: FindingKind) -> AdvisoryFinding {
+            AdvisoryFinding {
+                id: FindingId {
+                    pid,
+                    start_time_secs: start,
+                    kind,
+                },
+                confidence: Confidence::High,
+                observed_at_ms: 1,
+                explanation: String::new(),
+                evidence: FindingEvidence {
+                    sample_count: 0,
+                    span_ms: 0,
+                    cpu: None,
+                    memory: None,
+                    detachment: None,
+                    tree: None,
+                },
+            }
+        }
+
+        fn fixture_scan() -> BTreeMap<(u32, u64), ProcessProvenance> {
+            scan(vec![
+                user(10, 1, ParentContext::NoParent),
+                user(
+                    20,
+                    1,
+                    ParentContext::Resolved {
+                        pid: 10,
+                        start_time_secs: 1,
+                    },
+                ),
+                user(
+                    30,
+                    1,
+                    ParentContext::Resolved {
+                        pid: 20,
+                        start_time_secs: 1,
+                    },
+                ),
+                user(40, 1, ParentContext::NoParent),
+                user(50, 1, ParentContext::NoParent),
+            ])
+        }
+
+        fn ids(findings: &[AdvisoryFinding]) -> Vec<FindingId> {
+            findings.iter().map(|finding| finding.id).collect()
+        }
+
+        #[test]
+        fn nested_trees_keep_only_the_outer_root() {
+            let provenance = fixture_scan();
+            let outer = finding(10, 1, FindingKind::MemoryTree);
+            let inner = finding(20, 1, FindingKind::MemoryTree);
+            let mut findings = vec![outer.clone(), inner.clone()];
+
+            let decisions = suppress_overlaps(&mut findings, &provenance);
+
+            assert_eq!(ids(&findings), vec![outer.id]);
+            assert_eq!(
+                decisions,
+                vec![OverlapDecision {
+                    removed: inner.id,
+                    kept: outer.id,
+                }]
+            );
+        }
+
+        #[test]
+        fn member_memory_finding_is_removed() {
+            let provenance = fixture_scan();
+            let tree = finding(10, 1, FindingKind::MemoryTree);
+            let member = finding(30, 1, FindingKind::Memory);
+            let mut findings = vec![tree.clone(), member.clone()];
+
+            let decisions = suppress_overlaps(&mut findings, &provenance);
+
+            assert_eq!(ids(&findings), vec![tree.id]);
+            assert!(decisions.is_empty());
+        }
+
+        #[test]
+        fn tree_root_memory_finding_is_removed() {
+            let provenance = fixture_scan();
+            let tree = finding(10, 1, FindingKind::MemoryTree);
+            let root_memory = finding(10, 1, FindingKind::Memory);
+            let mut findings = vec![tree.clone(), root_memory.clone()];
+
+            let decisions = suppress_overlaps(&mut findings, &provenance);
+
+            assert_eq!(ids(&findings), vec![tree.id]);
+            assert!(decisions.is_empty());
+        }
+
+        #[test]
+        fn memory_finding_outside_any_tree_survives() {
+            let provenance = fixture_scan();
+            let tree = finding(10, 1, FindingKind::MemoryTree);
+            let outside = finding(40, 1, FindingKind::Memory);
+            let mut findings = vec![outside.clone(), tree.clone()];
+
+            let decisions = suppress_overlaps(&mut findings, &provenance);
+
+            assert_eq!(ids(&findings), vec![tree.id, outside.id]);
+            assert!(decisions.is_empty());
+        }
+
+        #[test]
+        fn detached_finding_inside_tree_survives() {
+            let provenance = fixture_scan();
+            let tree = finding(10, 1, FindingKind::MemoryTree);
+            let detached = finding(30, 1, FindingKind::Detached);
+            let mut findings = vec![tree.clone(), detached.clone()];
+
+            let decisions = suppress_overlaps(&mut findings, &provenance);
+
+            assert_eq!(ids(&findings), vec![tree.id, detached.id]);
+            assert!(decisions.is_empty());
+        }
+
+        #[test]
+        fn unrelated_cpu_finding_survives() {
+            let provenance = fixture_scan();
+            let tree = finding(10, 1, FindingKind::MemoryTree);
+            let cpu = finding(40, 1, FindingKind::Cpu);
+            let mut findings = vec![tree.clone(), cpu.clone()];
+
+            let decisions = suppress_overlaps(&mut findings, &provenance);
+
+            assert_eq!(ids(&findings), vec![tree.id, cpu.id]);
+            assert!(decisions.is_empty());
+        }
+
+        #[test]
+        fn unrelated_trees_both_survive() {
+            let provenance = fixture_scan();
+            let first = finding(10, 1, FindingKind::MemoryTree);
+            let second = finding(50, 1, FindingKind::MemoryTree);
+            let mut findings = vec![second.clone(), first.clone()];
+
+            let decisions = suppress_overlaps(&mut findings, &provenance);
+
+            assert_eq!(ids(&findings), vec![first.id, second.id]);
+            assert!(decisions.is_empty());
+        }
+
+        #[test]
+        fn repeated_calls_are_deterministic() {
+            let provenance = fixture_scan();
+            let input = vec![
+                finding(40, 1, FindingKind::Cpu),
+                finding(30, 1, FindingKind::Detached),
+                finding(30, 1, FindingKind::Memory),
+                finding(20, 1, FindingKind::MemoryTree),
+                finding(10, 1, FindingKind::MemoryTree),
+            ];
+            let mut first = input.clone();
+            let first_decisions = suppress_overlaps(&mut first, &provenance);
+            let mut second = input;
+            let second_decisions = suppress_overlaps(&mut second, &provenance);
+
+            assert_eq!(first, second);
+            assert_eq!(first_decisions, second_decisions);
+            assert_eq!(
+                ids(&first),
+                vec![
+                    finding(10, 1, FindingKind::MemoryTree).id,
+                    finding(30, 1, FindingKind::Detached).id,
+                    finding(40, 1, FindingKind::Cpu).id,
+                ]
+            );
+        }
     }
 }
