@@ -86,10 +86,7 @@ pub fn coverage(
 ) -> Option<TreeCoverage> {
     let mut records: BTreeMap<(u32, u64), &ProcessRecord> = BTreeMap::new();
     for &identity in members {
-        let Some(record) = history.get(identity) else {
-            return None;
-        };
-        records.insert(identity, record);
+        records.insert(identity, history.get(identity)?);
     }
     let anchor = records
         .iter()
@@ -208,6 +205,38 @@ pub fn ancestry(
     ancestors
 }
 
+/// Validated ancestors without the 32-link cap; bounded only by scan size.
+fn full_ancestry(
+    provenance: &BTreeMap<(u32, u64), ProcessProvenance>,
+    identity: (u32, u64),
+) -> Vec<(u32, u64)> {
+    if identity.1 == 0 {
+        return Vec::new();
+    }
+    let mut ancestors = Vec::new();
+    let mut visited = BTreeSet::from([identity]);
+    let mut current = identity;
+    while let Some(row) = provenance.get(&current) {
+        let ParentContext::Resolved {
+            pid,
+            start_time_secs,
+        } = row.parent
+        else {
+            break;
+        };
+        if start_time_secs == 0 {
+            break;
+        }
+        let parent = (pid, start_time_secs);
+        if !visited.insert(parent) || !provenance.contains_key(&parent) {
+            break;
+        }
+        ancestors.push(parent);
+        current = parent;
+    }
+    ancestors
+}
+
 /// A nested tree finding removed in favour of its outermost reported root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverlapDecision {
@@ -218,7 +247,8 @@ pub struct OverlapDecision {
 /// Drops nested tree findings and individual findings covered by a reported tree.
 ///
 /// Reported roots are the `MemoryTree` identities present on entry. Ancestry is
-/// walked over validated edges only; every other kind passes through unchanged.
+/// walked over validated edges without a depth cap, so a deep member cannot sit
+/// beside its enclosing tree; every other kind passes through unchanged.
 pub fn suppress_overlaps(
     findings: &mut Vec<AdvisoryFinding>,
     provenance: &BTreeMap<(u32, u64), ProcessProvenance>,
@@ -234,7 +264,7 @@ pub fn suppress_overlaps(
     findings.retain(|finding| match finding.id.kind {
         FindingKind::MemoryTree => {
             // Nearest-first ancestry reversed: the outermost reported root wins.
-            match ancestry(provenance, finding.id.identity())
+            match full_ancestry(provenance, finding.id.identity())
                 .iter()
                 .rev()
                 .find_map(|ancestor| tree_ids.get(ancestor).copied())
@@ -252,7 +282,7 @@ pub fn suppress_overlaps(
         FindingKind::Memory => {
             let identity = finding.id.identity();
             !tree_ids.contains_key(&identity)
-                && !ancestry(provenance, identity)
+                && !full_ancestry(provenance, identity)
                     .iter()
                     .any(|ancestor| tree_ids.contains_key(ancestor))
         }
@@ -929,12 +959,9 @@ mod tests {
             evidence(50, 5, Some(0)),
         ]);
         let forest = build_forest(&scan, &session, Some((30, 3)));
-        assert_eq!(
-            select_roots(&scan, &session, Some((30, 3))),
-            vec![(10, 1)]
-        );
-        let members = traverse(&forest, (10, 1), &BTreeMap::new(), &BTreeSet::new())
-            .expect("root in forest");
+        assert_eq!(select_roots(&scan, &session, Some((30, 3))), vec![(10, 1)]);
+        let members =
+            traverse(&forest, (10, 1), &BTreeMap::new(), &BTreeSet::new()).expect("root in forest");
         assert_eq!(members.identities, vec![(10, 1), (50, 5)]);
         assert_eq!(members.root_children, 1);
     }
@@ -1158,6 +1185,31 @@ mod tests {
             let tree = finding(10, 1, FindingKind::MemoryTree);
             let member = finding(30, 1, FindingKind::Memory);
             let mut findings = vec![tree.clone(), member.clone()];
+
+            let decisions = suppress_overlaps(&mut findings, &provenance);
+
+            assert_eq!(ids(&findings), vec![tree.id]);
+            assert!(decisions.is_empty());
+        }
+
+        #[test]
+        fn deep_member_memory_is_suppressed_by_outer_tree() {
+            let mut rows = Vec::with_capacity(40);
+            for pid in 1..=40_u32 {
+                let parent = if pid == 1 {
+                    ParentContext::NoParent
+                } else {
+                    ParentContext::Resolved {
+                        pid: pid - 1,
+                        start_time_secs: 1,
+                    }
+                };
+                rows.push(user(pid, 1, parent));
+            }
+            let provenance = scan(rows);
+            let tree = finding(1, 1, FindingKind::MemoryTree);
+            let deep = finding(40, 1, FindingKind::Memory);
+            let mut findings = vec![tree.clone(), deep.clone()];
 
             let decisions = suppress_overlaps(&mut findings, &provenance);
 
