@@ -493,6 +493,7 @@ fn explain_and_dismiss_work_against_a_live_daemon() {
                 run_scans: 12,
                 corroborator: DetachmentCorroborator::Cpu,
             }),
+            tree: None,
         },
     };
     let now_ms = timestamp_ms();

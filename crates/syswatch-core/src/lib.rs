@@ -50,7 +50,7 @@ pub use explain::{
 };
 pub use findings::{
     AdvisoryFinding, Confidence, CpuActivity, DetachmentCorroborator, DetachmentEvidence,
-    FindingEvidence, FindingId, FindingKind, MemoryActivity, SuggestionsSnapshot,
+    FindingEvidence, FindingId, FindingKind, MemoryActivity, SuggestionsSnapshot, TreeEvidence,
 };
 pub use history::{HistoryLimits, ProcessHistory, ProcessObservation, ProcessRecord};
 pub use preflight::{

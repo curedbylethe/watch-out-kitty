@@ -175,6 +175,7 @@ mod tests {
                 cpu: None,
                 memory: None,
                 detachment: None,
+                tree: None,
             },
         }
     }

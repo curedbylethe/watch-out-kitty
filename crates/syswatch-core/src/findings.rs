@@ -19,6 +19,18 @@ pub struct FindingEvidence {
     /// Detachment evidence, only for a `Detached` finding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detachment: Option<DetachmentEvidence>,
+    /// Tree evidence, only for a `MemoryTree` finding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree: Option<TreeEvidence>,
+}
+
+/// Aggregate evidence of a stable idle subtree.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TreeEvidence {
+    /// Number of identities in the reported subtree, including the root.
+    pub member_count: u32,
+    /// Number of validated direct children of the root.
+    pub root_children: u32,
 }
 
 /// Evidence of a sustained detached context.
@@ -113,6 +125,7 @@ impl FindingEvidence {
             cpu,
             memory,
             detachment: None,
+            tree: None,
         }
     }
 }
@@ -128,6 +141,9 @@ pub enum FindingKind {
     Cpu,
     /// Memory activity finding.
     Memory,
+    /// Sustained idle subtree whose summed memory clears a tree floor.
+    #[serde(rename = "tree")]
+    MemoryTree,
     /// Sustained, corroborated detached-context finding.
     Detached,
 }
@@ -174,6 +190,7 @@ impl std::fmt::Display for FindingKind {
         f.write_str(match self {
             Self::Cpu => "cpu",
             Self::Memory => "memory",
+            Self::MemoryTree => "tree",
             Self::Detached => "detached",
         })
     }
@@ -293,6 +310,7 @@ mod tests {
                 cpu: None,
                 memory: None,
                 detachment: None,
+                tree: None,
             },
         }
     }
@@ -402,6 +420,38 @@ mod tests {
                 .evidence
                 .detachment
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn tree_kind_and_evidence_use_stable_wire_names() {
+        use super::TreeEvidence;
+
+        assert!(!FindingKind::MemoryTree.action_eligible());
+        assert_eq!(FindingKind::MemoryTree.to_string(), "tree");
+        assert_eq!(
+            serde_json::to_string(&FindingKind::MemoryTree).unwrap(),
+            "\"tree\""
+        );
+        assert_eq!(
+            serde_json::from_str::<FindingKind>("\"tree\"").unwrap(),
+            FindingKind::MemoryTree
+        );
+
+        let mut found = finding(42, 1, FindingKind::MemoryTree, 1);
+        let without = serde_json::to_string(&found).unwrap();
+        assert!(!without.contains("\"tree\":"));
+        assert!(found.evidence.tree.is_none());
+
+        found.evidence.tree = Some(TreeEvidence {
+            member_count: 7,
+            root_children: 2,
+        });
+        let serialized = serde_json::to_string(&found).unwrap();
+        assert!(serialized.contains(r#""tree":{"member_count":7,"root_children":2}"#));
+        assert_eq!(
+            serde_json::from_str::<AdvisoryFinding>(&serialized).unwrap(),
+            found
         );
     }
 

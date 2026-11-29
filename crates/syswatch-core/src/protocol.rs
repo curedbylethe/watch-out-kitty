@@ -502,6 +502,7 @@ mod tests {
                     max_bytes: 200,
                 }),
                 detachment: None,
+                tree: None,
             },
         }
     }
