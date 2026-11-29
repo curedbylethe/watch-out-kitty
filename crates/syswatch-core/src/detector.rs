@@ -1497,6 +1497,7 @@ impl Detector for DuplicateWorkerDetector {
                 .map(|(at, _)| at);
             let mut idle = false;
             let mut idle_span_ms = 0;
+            let mut candidate_observed_at_ms = newest_ms;
             if let Some(at) = busy_at {
                 rejections.insert(identity, (Some(at), RejectionReason::CpuAboveIdleCeiling));
             } else {
@@ -1520,8 +1521,12 @@ impl Detector for DuplicateWorkerDetector {
                         .map(|observation| observation.timestamp_ms)
                         .max()
                         .expect("valid observations are present");
+                    candidate_observed_at_ms = last_ms;
                     idle_span_ms = last_ms.saturating_sub(first_ms);
-                    if idle_span_ms < config.min_worker_span_ms {
+                    if view.now_ms.saturating_sub(last_ms) > config.max_worker_staleness_ms {
+                        rejections
+                            .insert(identity, (Some(last_ms), RejectionReason::StaleObservation));
+                    } else if idle_span_ms < config.min_worker_span_ms {
                         rejections.insert(
                             identity,
                             (Some(last_ms), RejectionReason::InsufficientHistory),
@@ -1535,7 +1540,7 @@ impl Detector for DuplicateWorkerDetector {
             let candidate = WorkerCandidate {
                 identity,
                 first_seen_ms: record.first_seen_ms,
-                observed_at_ms: newest_ms,
+                observed_at_ms: candidate_observed_at_ms,
                 idle_span_ms,
                 parent,
                 session,
@@ -4583,6 +4588,31 @@ mod tests {
                 rows(&MEMBERS, &[501; 3], parent_of(SUPERVISOR)),
                 sessions(&MEMBERS, &[Some(1); 3], &[Some(0); 3]),
             )
+        }
+
+        #[test]
+        fn stale_cpu_samples_cannot_report_workers() {
+            let (mut h, rows, s) = fixture();
+            let now = NOW_MS + 80_000;
+            let processes: Vec<_> = MEMBERS
+                .iter()
+                .map(|&id| snapshot(id, f32::NAN, 20))
+                .collect();
+            h.record_scan(now, &processes);
+            let view = EvaluationView {
+                history: &h,
+                provenance: &rows,
+                session: &s,
+                monitor: None,
+                now_ms: now,
+            };
+            let (findings, records) =
+                DuplicateWorkerDetector.evaluate(&view, &DetectorConfig::default());
+            assert!(findings.is_empty());
+            assert_eq!(
+                rejection(&records, MEMBERS[0]),
+                Some(&RejectionReason::StaleObservation)
+            );
         }
 
         #[test]
