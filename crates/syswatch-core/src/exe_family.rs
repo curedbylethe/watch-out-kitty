@@ -145,7 +145,20 @@ impl ResolveCache {
             )
         } else {
             let (canonical, link_state, exists) = self.cached_resolution(path);
-            (family_from(&canonical, link_state), !exists)
+            if link_state == LinkState::Unresolved {
+                (
+                    ExecutableFamily {
+                        program_key: String::new(),
+                        install_key: None,
+                        version: None,
+                        role: ExecutableRole::Unknown,
+                        link_state,
+                    },
+                    true,
+                )
+            } else {
+                (family_from(&canonical, link_state), !exists)
+            }
         };
         let replaced = previous.is_some_and(|previous| {
             previous.family.family_key() != family.family_key()
@@ -167,6 +180,7 @@ impl ResolveCache {
         }
 
         let (canonical, hops, resolved) = bounded_resolve(path);
+        let resolved = resolved && canonical.file_name().is_some();
         let canonical = if resolved {
             canonical
         } else {
@@ -179,7 +193,7 @@ impl ResolveCache {
         } else {
             LinkState::Symlink { hops }
         };
-        let exists = fs::metadata(&canonical).is_ok();
+        let exists = resolved && fs::metadata(&canonical).is_ok();
 
         let mut state = self.state.borrow_mut();
         if state.entries.len() >= RESOLVE_CACHE_CAP
@@ -414,6 +428,27 @@ mod tests {
         assert_eq!(alpha.family.version, Some(ExeVersion("2.1.330".into())));
         assert_ne!(alpha.family.family_key(), beta.family.family_key());
         assert!(alpha.missing && beta.missing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unresolved_links_and_root_have_no_family() {
+        let tree = TempTree::new();
+        let target = tree.file("real/daemon/2.0.0/daemon");
+        let mut next = target;
+        for i in 0..9 {
+            let link = tree.path(&format!("link{i}"));
+            symlink(&next, &link);
+            next = link;
+        }
+        let cycle = tree.path("cycle");
+        symlink(&cycle, &cycle);
+        for path in [&next, &cycle, Path::new("/")] {
+            let observation = ResolveCache::new().observe(path);
+            assert_eq!(observation.family.link_state, LinkState::Unresolved);
+            assert!(observation.family.program_key.is_empty());
+            assert!(observation.missing);
+        }
     }
 
     #[test]
