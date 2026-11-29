@@ -225,6 +225,39 @@ pub fn render_inspect(
             tree.member_count, tree.root_children,
         )
     });
+    let generation = evidence.generation.as_ref().map(|generation| {
+        let mut lines = vec![
+            format!(
+                "  Versions: observed {} while {} was observed in the same scan",
+                generation.older_version.as_deref().unwrap_or("<unknown>"),
+                generation.newer_version.as_deref().unwrap_or("<unknown>"),
+            ),
+            format!(
+                "  Observed versions: {} (recognized: {})",
+                generation.observed_versions, generation.version_recognized,
+            ),
+            format!(
+                "  Generation: newer seen {}, age {} s, {} idle ticks",
+                generation.newer_generation_seen, generation.age_secs, generation.idle_ticks,
+            ),
+        ];
+        if generation.executable_missing || generation.executable_replaced {
+            lines.push(format!(
+                "  Executable: {}{}",
+                if generation.executable_missing {
+                    "missing at observation"
+                } else {
+                    "present at observation"
+                },
+                if generation.executable_replaced {
+                    "; family or version changed"
+                } else {
+                    ""
+                },
+            ));
+        }
+        lines.join("\n")
+    });
     let cpu = match (&evidence.cpu, &evidence.tree) {
         (None, _) => "  CPU: not measured".to_owned(),
         (Some(cpu), None) => format!(
@@ -262,6 +295,9 @@ pub fn render_inspect(
     }
     if let Some(tree) = tree {
         evidence_lines.push(tree);
+    }
+    if let Some(generation) = generation {
+        evidence_lines.push(generation);
     }
     evidence_lines.extend([samples, cpu, memory]);
     let evidence_lines = evidence_lines.join("\n");
@@ -515,6 +551,10 @@ fn rejection_reason_text(reason: &RejectionReason) -> String {
         RejectionReason::BusyDescendant => "busy descendant".to_owned(),
         RejectionReason::AncestryUnresolved => "ancestry unresolved".to_owned(),
         RejectionReason::HistoryTooShort => "history too short".to_owned(),
+        RejectionReason::VersionUnrecognized => "version unrecognized".to_owned(),
+        RejectionReason::NoNewerGenerationObserved => "no newer generation observed".to_owned(),
+        RejectionReason::GenerationNotIdle => "generation not idle".to_owned(),
+        RejectionReason::InsufficientHistory => "insufficient history".to_owned(),
         RejectionReason::NotReportable(reasons) => format!(
             "not reportable: {}",
             reasons
@@ -652,7 +692,8 @@ mod tests {
         evaluation::{EvaluationOutcome, RejectionReason},
         findings::{
             AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, CpuActivity,
-            FindingEvidence, FindingId, FindingKind, MemoryActivity, TreeEvidence,
+            FindingEvidence, FindingId, FindingKind, GenerationEvidence, MemoryActivity,
+            TreeEvidence,
         },
         preflight::{PreflightAssessment, PreflightConclusion, PreflightReason, RequestedAction},
         protocol::{ErrorCode, PROTOCOL_VERSION, ProtocolError, Response},
@@ -918,6 +959,7 @@ mod tests {
                 detachment: None,
                 tree: None,
                 abandonment: None,
+                generation: None,
             },
         }
     }
@@ -976,6 +1018,7 @@ mod tests {
             detachment: None,
             tree: None,
             abandonment: None,
+            generation: None,
         };
         let rendered = render_inspect(
             &suggestions(vec![found]),
@@ -1031,6 +1074,7 @@ mod tests {
                 root_children: 2,
             }),
             abandonment: None,
+            generation: None,
         };
         let rendered = render_inspect(
             &suggestions(vec![found]),
@@ -1043,6 +1087,43 @@ mod tests {
         assert!(rendered.contains("  samples: 6 samples over 180.0s\n"));
         assert!(rendered.contains("  CPU: summed mean 0.2%, summed max 0.4%, 6 valid samples\n"));
         assert!(rendered.contains("  Memory: summed latest 90.0 MiB, summed max 96.0 MiB\n"));
+    }
+
+    #[test]
+    fn inspect_renders_generation_evidence_without_an_install_claim() {
+        let mut found = inspect_finding(
+            42,
+            1_700_000_000,
+            FindingKind::ExecutableGeneration,
+            "pid 42 observed version 2.1.330 while version 2.1.332 was observed in the same scan; review this older generation",
+        );
+        found.evidence.generation = Some(GenerationEvidence {
+            older_version: Some("2.1.330".into()),
+            newer_version: Some("2.1.332".into()),
+            version_recognized: true,
+            observed_versions: 2,
+            newer_generation_seen: true,
+            executable_missing: true,
+            executable_replaced: false,
+            age_secs: 3_720,
+            idle_ticks: 6,
+        });
+        let rendered = render_inspect(
+            &suggestions(vec![found]),
+            reference(42, 1_700_000_000, FindingKind::ExecutableGeneration),
+            NOW,
+        )
+        .unwrap();
+        assert!(rendered.starts_with("Finding: 42-1700000000-generation\nKind: generation\n"));
+        assert!(rendered.contains(
+            "  Versions: observed 2.1.330 while 2.1.332 was observed in the same scan\n"
+        ));
+        assert!(rendered.contains("  Observed versions: 2 (recognized: true)\n"));
+        assert!(rendered.contains("  Generation: newer seen true, age 3720 s, 6 idle ticks\n"));
+        assert!(rendered.contains("  Executable: missing at observation\n"));
+        for forbidden in ["installed", "current", "latest", "safe to terminate"] {
+            assert!(!rendered.contains(forbidden), "{forbidden}");
+        }
     }
 
     #[test]
@@ -1080,6 +1161,7 @@ mod tests {
                 previous_parent_pid: Some(7),
                 parent_changed_at_ms: Some(1_700_000_000_100),
             }),
+            generation: None,
         };
         let rendered = render_inspect(
             &suggestions(vec![found]),
@@ -1265,6 +1347,21 @@ mod tests {
             (RejectionReason::BusyDescendant, "busy descendant"),
             (RejectionReason::AncestryUnresolved, "ancestry unresolved"),
             (RejectionReason::HistoryTooShort, "history too short"),
+        ] {
+            assert_eq!(rejection_reason_text(&reason), text);
+        }
+    }
+
+    #[test]
+    fn explain_names_the_generation_rejection_reasons() {
+        for (reason, text) in [
+            (RejectionReason::VersionUnrecognized, "version unrecognized"),
+            (
+                RejectionReason::NoNewerGenerationObserved,
+                "no newer generation observed",
+            ),
+            (RejectionReason::GenerationNotIdle, "generation not idle"),
+            (RejectionReason::InsufficientHistory, "insufficient history"),
         ] {
             assert_eq!(rejection_reason_text(&reason), text);
         }
