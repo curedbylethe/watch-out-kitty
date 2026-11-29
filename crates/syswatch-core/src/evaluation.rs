@@ -99,6 +99,14 @@ pub enum RejectionReason {
     GenerationNotIdle,
     /// Age, retained ticks, span or staleness did not meet the generation floor.
     InsufficientHistory,
+    /// Too few peers, too few idle peers, or no corroborated supervision.
+    RedundancyUncorroborated,
+    /// A group member had a positive interactive terminal association.
+    MultipleSessions,
+    /// The executable role was not recognized from a basename token.
+    RoleUnrecognized,
+    /// Neither a same-scan supervisor nor session evidence was available.
+    FamilyUnresolved,
 }
 
 /// Outcome of one detector for one observed process.

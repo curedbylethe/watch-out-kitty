@@ -28,6 +28,9 @@ pub struct FindingEvidence {
     /// Generation evidence, only for an `ExecutableGeneration` finding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<GenerationEvidence>,
+    /// Worker evidence, only for a `DuplicateWorker` finding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerEvidence>,
 }
 
 /// Aggregate evidence of a stable idle subtree.
@@ -117,6 +120,45 @@ pub struct GenerationEvidence {
     pub age_secs: u64,
     /// Number of retained idle ticks supporting the finding.
     pub idle_ticks: u32,
+}
+
+/// Evidence of comparable background processes that appear redundant.
+///
+/// Only counts, booleans, a closed role category and an observed span are
+/// carried. No peer identity, path, name, session id or version is exposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkerEvidence {
+    /// Number of identities in the reported group, including the anchor.
+    pub peer_count: u32,
+    /// Number of group members that cleared the idle gates.
+    pub idle_peers: u32,
+    /// Whether group members shared one same-scan supervisor identity.
+    pub shared_supervisor: bool,
+    /// Whether group members shared a session or process-group identity.
+    pub shared_session: bool,
+    /// Closed role category shared by the group.
+    pub role: WorkerRole,
+    /// Span of the anchor's valid idle observations, in milliseconds.
+    pub observed_span_ms: u64,
+}
+
+/// Closed role vocabulary for a duplicate worker group.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerRole {
+    /// Long-lived service role.
+    Daemon,
+    /// Worker role.
+    Worker,
+    /// Helper role.
+    Helper,
+    /// Spare role.
+    Spare,
+    /// Unrecognized role; never reported.
+    Unknown,
 }
 
 /// Evidence of a sustained detached context.
@@ -214,6 +256,7 @@ impl FindingEvidence {
             tree: None,
             abandonment: None,
             generation: None,
+            worker: None,
         }
     }
 }
@@ -240,6 +283,9 @@ pub enum FindingKind {
     /// Older idle executable generation running alongside a newer one.
     #[serde(rename = "generation")]
     ExecutableGeneration,
+    /// Comparable background processes that appear redundant under shared supervision.
+    #[serde(rename = "worker")]
+    DuplicateWorker,
 }
 
 impl FindingKind {
@@ -288,6 +334,19 @@ impl std::fmt::Display for FindingKind {
             Self::Detached => "detached",
             Self::Abandoned => "abandonment",
             Self::ExecutableGeneration => "generation",
+            Self::DuplicateWorker => "worker",
+        })
+    }
+}
+
+impl std::fmt::Display for WorkerRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Daemon => "daemon",
+            Self::Worker => "worker",
+            Self::Helper => "helper",
+            Self::Spare => "spare",
+            Self::Unknown => "unknown",
         })
     }
 }
@@ -356,7 +415,7 @@ pub fn sort(findings: &mut [AdvisoryFinding]) {
 mod tests {
     use super::{
         AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, FindingEvidence,
-        FindingId, FindingKind, GenerationEvidence, sort,
+        FindingId, FindingKind, GenerationEvidence, WorkerEvidence, WorkerRole, sort,
     };
     use crate::history::{HistoryLimits, ProcessHistory};
     use crate::snapshot::ProcessSnapshot;
@@ -412,6 +471,7 @@ mod tests {
                 tree: None,
                 abandonment: None,
                 generation: None,
+                worker: None,
             },
         }
     }
@@ -564,6 +624,7 @@ mod tests {
         assert!(!FindingKind::MemoryTree.action_eligible());
         assert!(!FindingKind::Abandoned.action_eligible());
         assert!(!FindingKind::ExecutableGeneration.action_eligible());
+        assert!(!FindingKind::DuplicateWorker.action_eligible());
     }
 
     #[test]
@@ -675,6 +736,7 @@ mod tests {
             FindingKind::Detached,
             FindingKind::Abandoned,
             FindingKind::ExecutableGeneration,
+            FindingKind::DuplicateWorker,
         ] {
             let wire = serde_json::to_string(&kind).unwrap();
             assert_eq!(kind.to_string(), wire.trim_matches('"'));
@@ -700,6 +762,10 @@ mod tests {
             serde_json::to_string(&FindingKind::ExecutableGeneration).unwrap(),
             "\"generation\""
         );
+        assert_eq!(
+            serde_json::to_string(&FindingKind::DuplicateWorker).unwrap(),
+            "\"worker\""
+        );
         assert_eq!(serde_json::to_string(&Confidence::Low).unwrap(), "\"low\"");
         assert_eq!(
             serde_json::to_string(&Confidence::Medium).unwrap(),
@@ -716,6 +782,7 @@ mod tests {
             FindingKind::Detached,
             FindingKind::Abandoned,
             FindingKind::ExecutableGeneration,
+            FindingKind::DuplicateWorker,
         ] {
             assert_eq!(
                 serde_json::from_str::<FindingKind>(&serde_json::to_string(&kind).unwrap())
@@ -878,6 +945,53 @@ mod tests {
             serde_json::from_str::<AdvisoryFinding>(&serialized).unwrap(),
             found
         );
+    }
+
+    #[test]
+    fn worker_kind_and_evidence_use_stable_wire_names() {
+        assert_eq!(FindingKind::DuplicateWorker.to_string(), "worker");
+        assert_eq!(
+            serde_json::to_string(&FindingKind::DuplicateWorker).unwrap(),
+            "\"worker\""
+        );
+        assert_eq!(
+            serde_json::from_str::<FindingKind>("\"worker\"").unwrap(),
+            FindingKind::DuplicateWorker
+        );
+        let id = FindingId {
+            pid: 42,
+            start_time_secs: 1_700_000_000,
+            kind: FindingKind::DuplicateWorker,
+        };
+        assert_eq!(id.reference(), "42-1700000000-worker");
+
+        let mut found = finding(42, 1_700_000_000, FindingKind::DuplicateWorker, 10);
+        assert!(
+            !serde_json::to_string(&found)
+                .unwrap()
+                .contains("\"worker\":{")
+        );
+        found.evidence.worker = Some(WorkerEvidence {
+            peer_count: 3,
+            idle_peers: 2,
+            shared_supervisor: true,
+            shared_session: false,
+            role: WorkerRole::Daemon,
+            observed_span_ms: 120_001,
+        });
+        let serialized = serde_json::to_string(&found).unwrap();
+        assert_eq!(
+            serialized,
+            r#"{"id":{"pid":42,"start_time_secs":1700000000,"kind":"worker"},"confidence":"medium","observed_at_ms":10,"explanation":"pid 42 (worker) used CPU continuously over the retained window","evidence":{"sample_count":0,"span_ms":0,"cpu":null,"memory":null,"worker":{"peer_count":3,"idle_peers":2,"shared_supervisor":true,"shared_session":false,"role":"daemon","observed_span_ms":120001}}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<AdvisoryFinding>(&serialized).unwrap(),
+            found
+        );
+        let block = serialized.split("\"worker\":").nth(1).unwrap();
+        for forbidden in ["/usr/bin/", "svc-agent", "--flag", "1700000000"] {
+            assert!(!block.contains(forbidden), "{forbidden} leaked");
+        }
     }
 
     #[test]
