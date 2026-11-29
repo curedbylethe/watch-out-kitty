@@ -51,8 +51,9 @@ pub use explain::{
     DetectorEvaluation, Disposition, Explanation, ExplanationQuery, ReportVerdict, Resolution,
 };
 pub use findings::{
-    AdvisoryFinding, Confidence, CpuActivity, DetachmentCorroborator, DetachmentEvidence,
-    FindingEvidence, FindingId, FindingKind, MemoryActivity, SuggestionsSnapshot, TreeEvidence,
+    AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, CpuActivity,
+    DetachmentCorroborator, DetachmentEvidence, FindingEvidence, FindingId, FindingKind,
+    MemoryActivity, SuggestionsSnapshot, TreeEvidence,
 };
 pub use history::{HistoryLimits, ProcessHistory, ProcessObservation, ProcessRecord};
 pub use preflight::{

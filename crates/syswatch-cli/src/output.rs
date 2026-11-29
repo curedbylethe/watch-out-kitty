@@ -845,6 +845,7 @@ mod tests {
                 memory: None,
                 detachment: None,
                 tree: None,
+                abandonment: None,
             },
         }
     }
@@ -902,6 +903,7 @@ mod tests {
             }),
             detachment: None,
             tree: None,
+            abandonment: None,
         };
         let rendered = render_inspect(
             &suggestions(vec![found]),
@@ -956,6 +958,7 @@ mod tests {
                 member_count: 3,
                 root_children: 2,
             }),
+            abandonment: None,
         };
         let rendered = render_inspect(
             &suggestions(vec![found]),

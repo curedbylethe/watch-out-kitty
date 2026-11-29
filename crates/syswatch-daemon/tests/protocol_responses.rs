@@ -188,6 +188,7 @@ fn detached_finding(pid: u32, start_time_secs: u64) -> AdvisoryFinding {
                 corroborator: DetachmentCorroborator::Cpu,
             }),
             tree: None,
+            abandonment: None,
         },
     }
 }

@@ -536,6 +536,7 @@ impl Detector for IdleProcessTreeDetector {
                         member_count: members.member_count,
                         root_children: members.root_children,
                     }),
+                    abandonment: None,
                 },
             });
             records.push(EvaluationRecord {
