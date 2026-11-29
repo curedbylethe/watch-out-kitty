@@ -6,13 +6,14 @@ The Rust 2024 workspace contains `crates/syswatch-core` for telemetry,
 `crates/syswatch-daemon` for foreground sampling, and `crates/syswatch-cli` for status,
 process-ranking, and advisory findings output. The core exposes system collection, bounded process
 history, socket path resolution, snapshot data types, text reporting, and
-advisory findings and eligibility through `src/collector.rs`, `src/detector.rs`, `src/findings.rs`,
+advisory findings and eligibility through `src/collector.rs`, `src/detector.rs`, `src/tree.rs`, `src/findings.rs`,
 `src/eligibility.rs`, `src/history.rs`, `src/ipc.rs`, `src/preflight.rs`, `src/action.rs` (the typed
 action service that requests at most one SIGTERM after a fresh allowed preflight), `src/alerts.rs`
 (alert eligibility policy), `src/snapshot.rs`,
 and `src/report.rs`.
 The CLI modules are `src/args.rs`, `src/client.rs`, `src/output.rs`, and `src/main.rs`.
-The core's `examples/snapshot.rs` prints one diagnostic snapshot. See `README.md`
+The core's `examples/snapshot.rs` prints one diagnostic snapshot and
+`examples/tree_bench.rs` times tree evaluation over a synthetic forest. See `README.md`
 for setup, and `docs/architecture.md` for the example and the module map.
 
 ## Architecture boundary
@@ -55,7 +56,9 @@ pull request, never by a skipped test.
 ## Data semantics
 
 Memory fields and process memory use bytes. Usage fields are percentages.
-`MemorySnapshot` reports occupied physical RAM, not macOS memory pressure.
+A tree's summed RSS is a plain sum over validated members, is not de-duplicated,
+and is not reclaimable memory. `MemorySnapshot` reports occupied physical RAM,
+not macOS memory pressure.
 The first CPU sample is a warm-up and is not representative; CPU sampling
 requires an interval between refreshes. Per-process CPU can exceed 100% when a
 process uses multiple cores. Process identity is `(pid, start_time_secs)`;
@@ -82,7 +85,11 @@ The daemon evaluates advisory findings during process sampling and serves the
 most recent cached result through the read-only `suggestions` request. Requests
 never recompute findings. The reply carries finding identity, confidence,
 timestamps, explanation, and aggregate numeric evidence only; it contains no
-process names, paths, argv, or environment data. `wok explain <pid> [--start
+process names, paths, argv, or environment data. The `tree` kind describes a
+sustained idle subtree; it is advisory and never action-eligible. Its evidence
+carries aggregate counts only, with no member identities. Suppression drops
+nested `tree` findings and individual `memory` findings under a reported tree.
+`wok explain <pid> [--start
 <secs>]` serves cached evaluation records as typed reasons; an explanation is
 evidence only and never authorizes a process action.
 
@@ -128,8 +135,8 @@ authorize a process action. Report eligibility and action eligibility are
 separate. Report eligibility decides whether a process may appear in a read-only
 finding; action eligibility decides whether a later advisory rule may consider
 it. A finding kind declares action eligibility: only `memory` is eligible, and
-new kinds default to false. Action eligibility reads no CPU, memory, or lifetime
-signal, and unknown terminal association does not mean detached.
+new kinds, including `tree`, default to false. Action eligibility reads no CPU,
+memory, or lifetime signal, and unknown terminal association does not mean detached.
 A zero start time is insufficient identity for advice; `Unknown` there is not
 evidence that the process is abandoned. A preflight assessment decides only
 whether a later confirmation may be offered; it sends no signal and is never

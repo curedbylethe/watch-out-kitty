@@ -20,6 +20,22 @@ failure: offline, DNS failure, and rate limiting print nothing and are not
 retried before the next daily check. Set `WOK_DISABLE_UPDATE_CHECK=1` to
 stop the check entirely.
 
+## Tree detector
+
+`crates/syswatch-core/src/tree.rs` builds one validated parent/child forest from
+one scan's provenance. An edge needs a parent identity from the same scan; an
+unvalidated or missing parent truncates the subtree. The detector in
+`detector.rs` selects user-owned roots without a controlling terminal, traverses
+each root once with a shared visited set, and derives coverage by joining member
+observations on scan timestamps from bounded history. Evidence carries aggregate
+member and root-child counts, summed resident bytes and summed CPU; summed
+resident bytes are a plain sum, not reclaimable memory. Before the daemon serves
+suggestions, `suppress_overlaps` drops nested tree findings and individual
+memory findings under a reported tree. The detector runs on process-sampling
+ticks alongside the idle-memory and detached-context detectors; a request serves
+the cached result and never recomputes it. See [Measurement semantics](measurements.md)
+for thresholds and evidence fields.
+
 ## Module map
 
 | Path | Contents |
@@ -29,7 +45,8 @@ stop the check entirely.
 | `crates/syswatch-core/src/provenance.rs` | Internal process provenance metadata |
 | `crates/syswatch-core/src/session.rs` | Collector advisory terminal and session evidence |
 | `crates/syswatch-core/src/config.rs` | Validated monitoring intervals |
-| `crates/syswatch-core/src/detector.rs` | Advisory idle memory and detached-context detectors |
+| `crates/syswatch-core/src/detector.rs` | Advisory idle memory, detached-context and idle-process-tree detectors |
+| `crates/syswatch-core/src/tree.rs` | Validated process forest, subtree traversal, coverage and overlap suppression |
 | `crates/syswatch-core/src/findings.rs` | Advisory findings, evidence, and cached suggestions payload |
 | `crates/syswatch-core/src/advisory.rs` | Read-only report eligibility and attachment verdicts from one scan's evidence |
 | `crates/syswatch-core/src/eligibility.rs` | Action eligibility; separate from report eligibility in `advisory.rs` |
@@ -46,6 +63,7 @@ stop the check entirely.
 | `crates/syswatch-core/src/protocol.rs` | Protocol version 2: monitoring, dismiss and explain are read-only or non-action requests; close requests are the only action requests |
 | `crates/syswatch-core/src/update.rs` | Release tag comparison and the one-key dismissal state file |
 | `crates/syswatch-core/examples/snapshot.rs` | One-time snapshot example |
+| `crates/syswatch-core/examples/tree_bench.rs` | Synthetic tree evaluation timing harness |
 | `crates/syswatch-daemon` | Foreground monitoring daemon |
 | `crates/syswatch-daemon/src/action.rs` | Daemon close handler: preview and guarded confirmation from the latest scan |
 | `crates/syswatch-daemon/src/clock.rs` | Interruptible monotonic clock |

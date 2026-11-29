@@ -32,9 +32,9 @@ socket.
 An advisory finding describes a process identity, finding kind, confidence,
 observation time, explanation, and evidence aggregated from retained process
 history samples. Evidence covers sampled CPU and memory activity; a detached
-finding also records its corroborator and run length. The kind is `cpu`, `memory`
-or `detached`. Only `memory` is action-eligible; the other kinds are read-only
-advice.
+finding also records its corroborator and run length. The kind is `cpu`, `memory`,
+`tree` or `detached`. Only `memory` is action-eligible; the other kinds are
+read-only advice.
 
 Confidence describes evidence coverage for the finding's kind. Low means fewer
 than two retained observations support the finding, or no valid measurement
@@ -83,6 +83,42 @@ result over IPC without recomputing it per request. `wok suggestions` prints
 the cached findings. The Kitty tab bar shows only their count; see [Advisory badge](../README.md#advisory-badge). A finding describes
 observed evidence and never authorizes a process action.
 
+The `tree` detector builds one parent/child forest from a single scan's
+validated provenance. An edge needs a parent identity with the same start time
+in that scan; an unvalidated or missing parent truncates the subtree. Only
+user-owned roots with a reported absent controlling terminal are candidates. A
+root is reported when at least three members, including the root, hold at least
+134 217 728 bytes (128 MiB) of summed resident memory, aligned tree ticks span
+at least 120 seconds, at least six ticks have a finite summed CPU sample, and
+summed CPU stays at or below 1.0% on every tick. The newest tick must be no more
+than 30 seconds old. Coverage joins each member's retained observations on scan
+timestamps, from the newest member's first scan to the earliest member exit; the
+first CPU sample is cold, so one tick can lack CPU. Summed resident memory is a
+plain sum over members, is not de-duplicated, and is not reclaimable memory.
+Several processes below the 256 MiB individual floor can clear the tree floor
+together. Tree evidence is aggregate: `sample_count`, `span_ms`, CPU maximum,
+mean and valid-sample count, memory latest and maximum bytes, plus
+`TreeEvidence` with `member_count` and `root_children`. Member identities are
+not carried as tree evidence or exposed by `wok suggestions`. Before serving
+suggestions, suppression keeps the outermost reported tree and drops nested
+`tree` findings and individual `memory` findings covered by a reported tree.
+The `tree` kind is never action-eligible and requests no process control.
+
+Tree evaluation cost was measured on 2026-11-29 on an Apple M1 with
+`cargo run --release -p syswatch-core --example tree_bench`. The harness builds
+1 024 identities in one nested tree, records 25 scans at the default 5-second
+interval, warms up once, then times 1 000 `IdleProcessTreeDetector::evaluate`
+calls over the same view. It printed:
+
+```
+scans=25 nodes=1024 findings_per_eval=1 evaluations=1000 total_us=1424761 per_eval_us=1424
+```
+
+Timing varies between runs; this is one measured run, not a bound. The figures
+cover evaluation only. They do not measure per-scan collection,
+provenance or session reads, history insertion, a coverage join on a real scan,
+IPC, or rendering, and they are not a wall-clock budget for the daemon path.
+
 ### Advisory eligibility
 
 Report eligibility and action eligibility are separate assessments. Report
@@ -123,9 +159,10 @@ evidence; a process whose chain does not fit is not read and stays unknown.
 
 ### Evaluation records and explanations
 Once the observation window is ready, each process tick produces one
-evaluation record per process per detector, with a named outcome. The daemon
-caches at most two records per process, 2048 at the default process limit, for
-that tick, and keeps no uncapped copy. Records are kept in identity order, so an
+evaluation record per process per detector, with a named outcome. The three
+detectors are idle memory, detached context and tree. The daemon caches at most
+three records per process, 3072 at the default process limit, for that tick, and
+keeps no uncapped copy. Records are kept in identity order, so an
 identity beyond the bound explains as not evaluated. The records never cross the socket as raw session evidence: `wok
 explain` serves typed reasons, verdicts and detector outcomes from the cached
 tick only, resolves a PID against that tick, and reports an unobserved PID as
