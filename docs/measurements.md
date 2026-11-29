@@ -183,6 +183,24 @@ or under an abandonment finding is dropped in the same suppression pass;
 generation findings are unaffected. The `worker` kind is advisory only and
 never action-eligible.
 
+Executable grouping cost was measured on 2026-11-30 on an Apple M1 with
+`cargo run --release -p syswatch-core --example exe_group_bench`. The harness
+builds 1 024 identities in one executable family across three versions, records
+26 scans at the default 5-second interval, warms up once, then times 1 000
+evaluations of `ExecutableGenerationDetector` and 1 000 of
+`DuplicateWorkerDetector` over the same view. It printed:
+
+```
+scans=26 nodes=1024 findings_per_eval=1 evaluations=1000 total_us=2544661 per_eval_us=2544
+```
+
+Timing varies between runs; this is one measured run, not a bound. The figures
+cover evaluation only. They do not measure per-scan collection, filesystem
+resolution, history insertion, IPC or rendering. Both detectors group a single
+pass over at most `HistoryLimits::max_processes` (1 024) identities with a
+`BTreeMap` key per group, so the code relies on O(n log n) cost independent of
+process count beyond that cap.
+
 ### Advisory eligibility
 
 Report eligibility and action eligibility are separate assessments. Report
