@@ -732,6 +732,16 @@ impl Detector for IdleAbandonmentDetector {
                 .filter(|tick| tick.summed_cpu_percent.is_some())
                 .map(|tick| tick.timestamp_ms)
                 .collect();
+            if !complete_ticks
+                .last()
+                .is_some_and(|&at| view.now_ms.saturating_sub(at) <= config.max_staleness_ms)
+            {
+                records.push(reject(
+                    RejectionReason::StaleObservation,
+                    complete_ticks.last().copied(),
+                ));
+                continue;
+            }
             let busy_at = coverage.ticks.iter().rev().find(|tick| {
                 members.identities.iter().any(|member| {
                     cpu_at(view, *member, tick.timestamp_ms)
@@ -2819,6 +2829,21 @@ mod tests {
             s: &BTreeMap<(u32, u64), SessionEvidence>,
         ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
             evaluate_at(h, rows, s, now_ms())
+        }
+
+        #[test]
+        fn stale_complete_cpu_ticks_reject_tree() {
+            let mut ticks = shifted(idle_ticks(&memories()));
+            for tick in &mut ticks[5..] {
+                tick.1[2].0 = f32::NAN;
+            }
+            let h = history(&samples(CHANGE_AT), &ticks, CHANGE_AT);
+            let (findings, records) = evaluate(&h, &provenance_rows(), &sessions());
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::StaleObservation)
+            );
         }
 
         #[test]
