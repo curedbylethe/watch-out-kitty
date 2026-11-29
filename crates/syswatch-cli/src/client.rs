@@ -247,7 +247,7 @@ mod tests {
             io::BufReader::new(&mut stream)
                 .read_line(&mut request)
                 .unwrap();
-            assert_eq!(request, "{\"version\":2,\"command\":\"status\"}\n");
+            assert_eq!(request, "{\"version\":3,\"command\":\"status\"}\n");
             stream.write_all(wire.as_bytes()).unwrap();
         });
         let response = request(
@@ -277,7 +277,7 @@ mod tests {
             io::BufReader::new(&mut stream)
                 .read_line(&mut request)
                 .unwrap();
-            assert_eq!(request, "{\"version\":2,\"command\":\"processes\"}\n");
+            assert_eq!(request, "{\"version\":3,\"command\":\"processes\"}\n");
             stream.write_all(wire.as_bytes()).unwrap();
         });
         let response = request(
@@ -310,7 +310,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 line,
-                "{\"version\":2,\"command\":\"explain\",\"pid\":42,\"start_time_secs\":7}\n"
+                "{\"version\":3,\"command\":\"explain\",\"pid\":42,\"start_time_secs\":7}\n"
             );
             stream.write_all(wire.as_bytes()).unwrap();
         });
@@ -474,7 +474,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0; 64];
             let _ = stream.read(&mut request);
-            stream.write_all(b"{\"kind\":\"error\",\"version\":3,\"code\":\"unavailable\",\"message\":\"x\"}\n").unwrap();
+            stream.write_all(b"{\"kind\":\"error\",\"version\":2,\"code\":\"unavailable\",\"message\":\"x\"}\n").unwrap();
         });
         assert!(matches!(
             request(
@@ -483,7 +483,7 @@ mod tests {
                 None,
                 Duration::from_secs(1)
             ),
-            Err(ClientError::ProtocolMismatch { found: 3, .. })
+            Err(ClientError::ProtocolMismatch { found: 2, .. })
         ));
         server.join().unwrap();
     }
