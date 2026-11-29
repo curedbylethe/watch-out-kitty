@@ -509,6 +509,7 @@ mod tests {
                 }),
                 detachment: None,
                 tree: None,
+                abandonment: None,
             },
         }
     }

@@ -22,6 +22,9 @@ pub struct FindingEvidence {
     /// Tree evidence, only for a `MemoryTree` finding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tree: Option<TreeEvidence>,
+    /// Abandonment evidence, only for an `Abandoned` finding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abandonment: Option<AbandonmentEvidence>,
 }
 
 /// Aggregate evidence of a stable idle subtree.
@@ -31,6 +34,90 @@ pub struct TreeEvidence {
     pub member_count: u32,
     /// Number of validated direct children of the root.
     pub root_children: u32,
+}
+
+/// One classified signal contributing to an abandonment assessment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum AbandonmentSignal {
+    /// The resolved parent identity changed between retained ticks.
+    ParentIdentityChanged,
+    /// The previous parent identity vanished from later scans.
+    ParentIdentityDisappeared,
+    /// Every valid CPU sample stayed at or below the idle ceiling.
+    ProlongedLowActivity,
+    /// Wall-clock age exceeds the span of retained history.
+    RootOlderThanHistory,
+    /// This tick's session evidence reports no controlling terminal.
+    DetachedContext,
+    /// More than one member was present in the latest tick.
+    LingeringDescendants,
+    /// The parent whose change is claimed lacks a same-scan identity.
+    AncestryUnresolved,
+    /// A controlling terminal is present this tick.
+    InteractiveTerminalPresent,
+    /// The root was supervised by launchd from its first observation.
+    SupervisedByLaunchd,
+    /// A member exceeded the idle CPU ceiling.
+    BusyDescendant,
+    /// Retained history is below the coverage floor.
+    HistoryTooShort,
+}
+
+/// Evidence of a corroborated abandonment candidate.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AbandonmentEvidence {
+    /// Signals joined across ticks, read directly from history.
+    pub observed: Vec<AbandonmentSignal>,
+    /// Signals inferred from this tick only.
+    pub inferred: Vec<AbandonmentSignal>,
+    /// Signals that weigh against the candidate.
+    pub contradictory: Vec<AbandonmentSignal>,
+    /// Number of identities in the reported subtree, including the root.
+    pub member_count: usize,
+    /// Plain sum of member RSS, in bytes; neither de-duplicated nor reclaimable.
+    pub subtree_rss_bytes: u64,
+    /// Wall-clock age from the root's start time, in seconds.
+    pub age_secs: u64,
+    /// Number of retained ticks contributing to this assessment.
+    pub observed_ticks: u32,
+    /// Time span across contributing ticks, in milliseconds.
+    pub observation_span_ms: u64,
+    /// Parent PID recorded before the change, when one was retained.
+    pub previous_parent_pid: Option<u32>,
+    /// Time of the parent change, in milliseconds since the Unix epoch.
+    pub parent_changed_at_ms: Option<u64>,
+}
+
+impl AbandonmentEvidence {
+    /// Assembles one evidence block from classified signals and aggregates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        observed: Vec<AbandonmentSignal>,
+        inferred: Vec<AbandonmentSignal>,
+        contradictory: Vec<AbandonmentSignal>,
+        member_count: usize,
+        subtree_rss_bytes: u64,
+        age_secs: u64,
+        observed_ticks: u32,
+        observation_span_ms: u64,
+        previous_parent_pid: Option<u32>,
+        parent_changed_at_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            observed,
+            inferred,
+            contradictory,
+            member_count,
+            subtree_rss_bytes,
+            age_secs,
+            observed_ticks,
+            observation_span_ms,
+            previous_parent_pid,
+            parent_changed_at_ms,
+        }
+    }
 }
 
 /// Evidence of a sustained detached context.
@@ -126,6 +213,7 @@ impl FindingEvidence {
             memory,
             detachment: None,
             tree: None,
+            abandonment: None,
         }
     }
 }
@@ -146,6 +234,9 @@ pub enum FindingKind {
     MemoryTree,
     /// Sustained, corroborated detached-context finding.
     Detached,
+    /// Corroborated long-lived tree whose parentage changed or vanished.
+    #[serde(rename = "abandonment")]
+    Abandoned,
 }
 
 impl FindingKind {
@@ -192,6 +283,7 @@ impl std::fmt::Display for FindingKind {
             Self::Memory => "memory",
             Self::MemoryTree => "tree",
             Self::Detached => "detached",
+            Self::Abandoned => "abandonment",
         })
     }
 }
@@ -258,7 +350,10 @@ pub fn sort(findings: &mut [AdvisoryFinding]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AdvisoryFinding, Confidence, FindingEvidence, FindingId, FindingKind, sort};
+    use super::{
+        AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, FindingEvidence,
+        FindingId, FindingKind, sort,
+    };
     use crate::history::{HistoryLimits, ProcessHistory};
     use crate::snapshot::ProcessSnapshot;
 
@@ -311,6 +406,7 @@ mod tests {
                 memory: None,
                 detachment: None,
                 tree: None,
+                abandonment: None,
             },
         }
     }
@@ -460,6 +556,79 @@ mod tests {
         assert!(FindingKind::Memory.action_eligible());
         assert!(!FindingKind::Cpu.action_eligible());
         assert!(!FindingKind::Detached.action_eligible());
+        assert!(!FindingKind::MemoryTree.action_eligible());
+        assert!(!FindingKind::Abandoned.action_eligible());
+    }
+
+    #[test]
+    fn abandonment_kind_round_trips_through_its_wire_name() {
+        assert_eq!(FindingKind::Abandoned.to_string(), "abandonment");
+        assert_eq!(
+            serde_json::to_string(&FindingKind::Abandoned).unwrap(),
+            "\"abandonment\""
+        );
+        assert_eq!(
+            serde_json::from_str::<FindingKind>("\"abandonment\"").unwrap(),
+            FindingKind::Abandoned
+        );
+
+        let found = finding(42, 1, FindingKind::Abandoned, 1);
+        assert!(
+            !serde_json::to_string(&found)
+                .unwrap()
+                .contains("abandonment\":{")
+        );
+    }
+
+    #[test]
+    fn abandonment_reference_uses_its_full_identity() {
+        let id = FindingId {
+            pid: 42,
+            start_time_secs: 1_700_000_000,
+            kind: FindingKind::Abandoned,
+        };
+        assert_eq!(id.reference(), "42-1700000000-abandonment");
+        assert_ne!(
+            id.reference(),
+            FindingId {
+                start_time_secs: 1_700_000_001,
+                ..id
+            }
+            .reference()
+        );
+    }
+
+    #[test]
+    fn abandonment_evidence_omits_names_and_paths() {
+        let evidence = AbandonmentEvidence::new(
+            vec![
+                AbandonmentSignal::ParentIdentityChanged,
+                AbandonmentSignal::ProlongedLowActivity,
+            ],
+            vec![AbandonmentSignal::LingeringDescendants],
+            vec![AbandonmentSignal::AncestryUnresolved],
+            3,
+            4_096,
+            7_200,
+            6,
+            150_000,
+            Some(10),
+            Some(1_699_999_900_000),
+        );
+        let serialized = serde_json::to_string(&evidence).unwrap();
+
+        for forbidden in ["claude", "svc-agent", "/usr/bin/", "--flag"] {
+            assert!(!serialized.contains(forbidden));
+        }
+        assert!(
+            serialized
+                .contains(r#""observed":["parent_identity_changed","prolonged_low_activity"]"#)
+        );
+        assert!(serialized.contains(r#""contradictory":["ancestry_unresolved"]"#));
+        assert_eq!(
+            serde_json::from_str::<AbandonmentEvidence>(&serialized).unwrap(),
+            evidence
+        );
     }
 
     #[test]
@@ -494,7 +663,12 @@ mod tests {
 
     #[test]
     fn kind_and_confidence_display_matches_wire_names() {
-        for kind in [FindingKind::Cpu, FindingKind::Memory, FindingKind::Detached] {
+        for kind in [
+            FindingKind::Cpu,
+            FindingKind::Memory,
+            FindingKind::Detached,
+            FindingKind::Abandoned,
+        ] {
             let wire = serde_json::to_string(&kind).unwrap();
             assert_eq!(kind.to_string(), wire.trim_matches('"'));
         }
@@ -525,7 +699,12 @@ mod tests {
             "\"high\""
         );
 
-        for kind in [FindingKind::Cpu, FindingKind::Memory, FindingKind::Detached] {
+        for kind in [
+            FindingKind::Cpu,
+            FindingKind::Memory,
+            FindingKind::Detached,
+            FindingKind::Abandoned,
+        ] {
             assert_eq!(
                 serde_json::from_str::<FindingKind>(&serde_json::to_string(&kind).unwrap())
                     .unwrap(),

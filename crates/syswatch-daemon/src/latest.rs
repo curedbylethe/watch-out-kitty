@@ -383,6 +383,7 @@ mod tests {
                 memory: None,
                 detachment: None,
                 tree: None,
+                abandonment: None,
             },
         }
     }

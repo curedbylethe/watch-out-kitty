@@ -391,6 +391,7 @@ mod tests {
             FindingKind::Detached,
             FindingKind::MemoryTree,
             FindingKind::Cpu,
+            FindingKind::Abandoned,
         ] {
             let candidate = FindingId {
                 kind,

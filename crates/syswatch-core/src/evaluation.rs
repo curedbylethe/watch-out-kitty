@@ -75,6 +75,22 @@ pub enum RejectionReason {
     TreeCpuIncomplete,
     /// Report eligibility suppressed the identity for the named reasons.
     NotReportable(Vec<ReportReason>),
+    /// Fewer independent signals than the corroboration floor.
+    CorroborationMissing,
+    /// No lifecycle signal was observed across retained ticks.
+    LifecycleEvidenceMissing,
+    /// Wall-clock age is below the configured minimum.
+    RootYoungerThanFloor,
+    /// The root was supervised from its first observation.
+    SupervisedRoot,
+    /// Terminal or session evidence shows an active context.
+    ActiveContext,
+    /// A subtree member exceeded the idle CPU ceiling.
+    BusyDescendant,
+    /// The claimed parent change lacks a same-scan parent identity.
+    AncestryUnresolved,
+    /// Retained history is below the configured coverage floor.
+    HistoryTooShort,
 }
 
 /// Outcome of one detector for one observed process.
