@@ -237,7 +237,7 @@ pub struct OverlapDecision {
 /// `Abandoned` roots suppress nested abandonment and covered `MemoryTree` roots.
 /// Surviving `MemoryTree` roots suppress nested trees and individual memory findings.
 /// Generation findings are unaffected. Ancestry uses validated edges without a
-/// depth cap; each coverage map is built once in this pass.
+/// depth cap.
 pub fn suppress_overlaps(
     findings: &mut Vec<AdvisoryFinding>,
     provenance: &BTreeMap<(u32, u64), ProcessProvenance>,
@@ -264,38 +264,6 @@ pub fn suppress_overlaps(
                 && !full_ancestry(provenance, *identity)
                     .iter()
                     .any(|ancestor| abandonment_ids.contains_key(ancestor))
-        })
-        .collect();
-
-    // One ancestry pass per scan identity, reused by the memory and worker arms.
-    let tree_cover: BTreeMap<(u32, u64), FindingId> = provenance
-        .keys()
-        .copied()
-        .filter_map(|identity| {
-            let root = if surviving_tree_ids.contains(&identity) {
-                Some(identity)
-            } else {
-                full_ancestry(provenance, identity)
-                    .into_iter()
-                    .rev()
-                    .find(|node| surviving_tree_ids.contains(node))
-            }?;
-            Some((identity, tree_ids[&root]))
-        })
-        .collect();
-    let abandonment_cover: BTreeMap<(u32, u64), FindingId> = provenance
-        .keys()
-        .copied()
-        .filter_map(|identity| {
-            let root = if abandonment_ids.contains_key(&identity) {
-                Some(identity)
-            } else {
-                full_ancestry(provenance, identity)
-                    .into_iter()
-                    .rev()
-                    .find(|node| abandonment_ids.contains_key(node))
-            }?;
-            Some((identity, abandonment_ids[&root]))
         })
         .collect();
 
@@ -342,13 +310,35 @@ pub fn suppress_overlaps(
                 true
             }
         }
-        FindingKind::Memory => !tree_cover.contains_key(&finding.id.identity()),
+        FindingKind::Memory => {
+            let identity = finding.id.identity();
+            surviving_tree_ids.is_empty()
+                || !full_ancestry(provenance, identity)
+                    .into_iter()
+                    .rev()
+                    .chain(std::iter::once(identity))
+                    .any(|node| surviving_tree_ids.contains(&node))
+        }
         FindingKind::DuplicateWorker => {
             let identity = finding.id.identity();
-            let kept = abandonment_cover
-                .get(&identity)
-                .copied()
-                .or_else(|| tree_cover.get(&identity).copied());
+            let kept = if tree_ids.is_empty() && abandonment_ids.is_empty() {
+                None
+            } else {
+                let ancestors = full_ancestry(provenance, identity);
+                ancestors
+                    .iter()
+                    .rev()
+                    .chain(std::iter::once(&identity))
+                    .find_map(|node| abandonment_ids.get(node).copied())
+                    .or_else(|| {
+                        ancestors
+                            .iter()
+                            .rev()
+                            .chain(std::iter::once(&identity))
+                            .find(|node| surviving_tree_ids.contains(node))
+                            .map(|node| tree_ids[node])
+                    })
+            };
             if let Some(kept) = kept {
                 decisions.push(OverlapDecision {
                     removed: finding.id,
@@ -1365,6 +1355,31 @@ mod tests {
 
             assert_eq!(ids(&findings), vec![tree.id, detached.id]);
             assert!(decisions.is_empty());
+        }
+
+        #[test]
+        fn worker_overlap_names_outer_surviving_root() {
+            for kind in [FindingKind::MemoryTree, FindingKind::Abandoned] {
+                let outer = finding(10, 1, kind);
+                let inner = finding(20, 1, kind);
+                let worker = finding(20, 1, FindingKind::DuplicateWorker);
+                let mut findings = vec![outer.clone(), inner, worker.clone()];
+                let decisions = suppress_overlaps(&mut findings, &fixture_scan());
+                assert!(
+                    decisions
+                        .iter()
+                        .any(|d| d.removed == worker.id && d.kept == outer.id)
+                );
+            }
+        }
+
+        #[test]
+        fn memory_at_tree_root_without_provenance_is_suppressed() {
+            let tree = finding(10, 1, FindingKind::MemoryTree);
+            let memory = finding(10, 1, FindingKind::Memory);
+            let mut findings = vec![tree.clone(), memory];
+            suppress_overlaps(&mut findings, &BTreeMap::new());
+            assert_eq!(ids(&findings), vec![tree.id]);
         }
 
         #[test]
