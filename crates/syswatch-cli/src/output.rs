@@ -2,7 +2,7 @@ use syswatch_core::{
     AttachmentGap, EvaluationOutcome, RejectionReason, ReportReason, ReportState, Resolution,
     action::{ActionDenial, ActionFailure, ActionOutcome},
     explain::Disposition,
-    findings::{self, FindingId},
+    findings::{self, AbandonmentSignal, FindingId},
     preflight,
     protocol::{ErrorCode, Response},
     report::{self, ProcessSort, format_bytes, format_cpu_percent},
@@ -190,6 +190,34 @@ pub fn render_inspect(
             evidence.span_ms as f64 / 1000.0,
         )
     };
+    let abandonment = evidence.abandonment.as_ref().map(|abandonment| {
+        let mut lines = vec![
+            format!("  Root age: {} s", abandonment.age_secs),
+            format!(
+                "  Tree: {} members, summed RSS {} (plain sum)",
+                abandonment.member_count,
+                format_bytes(abandonment.subtree_rss_bytes),
+            ),
+            format!(
+                "  observed ticks: {} over {:.1}s",
+                abandonment.observed_ticks,
+                abandonment.observation_span_ms as f64 / 1000.0,
+            ),
+            format!("  observed: {}", signal_list(&abandonment.observed)),
+            format!("  inferred: {}", signal_list(&abandonment.inferred)),
+            format!(
+                "  also observed: {}",
+                signal_list(&abandonment.contradictory)
+            ),
+        ];
+        if let Some(previous_parent_pid) = abandonment.previous_parent_pid {
+            lines.push(format!("  previous parent: {previous_parent_pid}"));
+        }
+        if let Some(parent_changed_at_ms) = abandonment.parent_changed_at_ms {
+            lines.push(format!("  parent changed at: {parent_changed_at_ms}"));
+        }
+        lines.join("\n")
+    });
     let tree = evidence.tree.as_ref().map(|tree| {
         format!(
             "  Tree: {} members, {} root children",
@@ -228,6 +256,9 @@ pub fn render_inspect(
         ),
     };
     let mut evidence_lines = Vec::new();
+    if let Some(abandonment) = abandonment {
+        evidence_lines.push(abandonment);
+    }
     if let Some(tree) = tree {
         evidence_lines.push(tree);
     }
@@ -420,6 +451,38 @@ fn attachment_gap_text(gap: &AttachmentGap) -> String {
     .to_owned()
 }
 
+/// Plain-language label for one classified abandonment signal. No label here
+/// asserts that a process was abandoned or that any action is safe.
+fn abandonment_signal_text(signal: &AbandonmentSignal) -> String {
+    match signal {
+        AbandonmentSignal::ParentIdentityChanged => "parent identity changed",
+        AbandonmentSignal::ParentIdentityDisappeared => "previous parent identity vanished",
+        AbandonmentSignal::ProlongedLowActivity => "prolonged low activity",
+        AbandonmentSignal::RootOlderThanHistory => "root older than retained history",
+        AbandonmentSignal::DetachedContext => "no controlling terminal this tick",
+        AbandonmentSignal::LingeringDescendants => "descendants still present",
+        AbandonmentSignal::AncestryUnresolved => "parent identity unresolved in this scan",
+        AbandonmentSignal::InteractiveTerminalPresent => "controlling terminal present",
+        AbandonmentSignal::SupervisedByLaunchd => "supervised by launchd",
+        AbandonmentSignal::BusyDescendant => "a member exceeded the idle ceiling",
+        AbandonmentSignal::HistoryTooShort => "retained history below the coverage floor",
+        other => return debug_token(other),
+    }
+    .to_owned()
+}
+
+fn signal_list(signals: &[AbandonmentSignal]) -> String {
+    if signals.is_empty() {
+        "(none)".to_owned()
+    } else {
+        signals
+            .iter()
+            .map(abandonment_signal_text)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 fn rejection_reason_text(reason: &RejectionReason) -> String {
     match reason {
         RejectionReason::NoHistoryRow => "no history row".to_owned(),
@@ -443,6 +506,14 @@ fn rejection_reason_text(reason: &RejectionReason) -> String {
         RejectionReason::DetachedRunTooShort => "detached run too short".to_owned(),
         RejectionReason::DetachedSpanTooShort => "detached span too short".to_owned(),
         RejectionReason::NoDetachedCorroborator => "no detached corroborator".to_owned(),
+        RejectionReason::CorroborationMissing => "corroboration missing".to_owned(),
+        RejectionReason::LifecycleEvidenceMissing => "lifecycle evidence missing".to_owned(),
+        RejectionReason::RootYoungerThanFloor => "root younger than floor".to_owned(),
+        RejectionReason::SupervisedRoot => "supervised root".to_owned(),
+        RejectionReason::ActiveContext => "active context".to_owned(),
+        RejectionReason::BusyDescendant => "busy descendant".to_owned(),
+        RejectionReason::AncestryUnresolved => "ancestry unresolved".to_owned(),
+        RejectionReason::HistoryTooShort => "history too short".to_owned(),
         RejectionReason::NotReportable(reasons) => format!(
             "not reportable: {}",
             reasons
@@ -579,8 +650,8 @@ mod tests {
         advisory::{ReportReason, ReportState},
         evaluation::{EvaluationOutcome, RejectionReason},
         findings::{
-            AdvisoryFinding, Confidence, CpuActivity, FindingEvidence, FindingId, FindingKind,
-            MemoryActivity, TreeEvidence,
+            AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, CpuActivity,
+            FindingEvidence, FindingId, FindingKind, MemoryActivity, TreeEvidence,
         },
         preflight::{PreflightAssessment, PreflightConclusion, PreflightReason, RequestedAction},
         protocol::{ErrorCode, PROTOCOL_VERSION, ProtocolError, Response},
@@ -974,6 +1045,78 @@ mod tests {
     }
 
     #[test]
+    fn inspect_explains_observed_and_inferred_evidence_without_a_verdict() {
+        let mut found = inspect_finding(
+            42,
+            1_700_000_000,
+            FindingKind::Abandoned,
+            "subtree held memory while idle; review this tree",
+        );
+        found.evidence = FindingEvidence {
+            sample_count: 6,
+            span_ms: 180_000,
+            cpu: None,
+            memory: None,
+            detachment: None,
+            tree: None,
+            abandonment: Some(AbandonmentEvidence::new(
+                vec![
+                    AbandonmentSignal::ParentIdentityChanged,
+                    AbandonmentSignal::ParentIdentityDisappeared,
+                    AbandonmentSignal::ProlongedLowActivity,
+                ],
+                vec![
+                    AbandonmentSignal::RootOlderThanHistory,
+                    AbandonmentSignal::DetachedContext,
+                    AbandonmentSignal::LingeringDescendants,
+                ],
+                vec![AbandonmentSignal::AncestryUnresolved],
+                3,
+                90 * 1024 * 1024,
+                3600,
+                6,
+                180_000,
+                Some(7),
+                Some(1_700_000_000_100),
+            )),
+        };
+        let rendered = render_inspect(
+            &suggestions(vec![found]),
+            reference(42, 1_700_000_000, FindingKind::Abandoned),
+            NOW,
+        )
+        .unwrap();
+        for line in [
+            "  Root age: 3600 s",
+            "  Tree: 3 members, summed RSS 90.0 MiB (plain sum)",
+            "  observed ticks: 6 over 180.0s",
+            "  observed: parent identity changed, previous parent identity vanished, prolonged low activity",
+            "  inferred: root older than retained history, no controlling terminal this tick, descendants still present",
+            "  also observed: parent identity unresolved in this scan",
+            "  previous parent: 7",
+            "  parent changed at: 1700000000100",
+        ] {
+            assert!(rendered.contains(line), "missing {line:?} in {rendered}");
+        }
+        assert!(rendered.starts_with("Finding: 42-1700000000-abandonment\nKind: abandonment\n"));
+        assert!(rendered.ends_with(
+            "Review suggestion only, not proof of abandonment or permission to terminate."
+        ));
+        let evidence = rendered.split("\n\n").nth(1).unwrap();
+        for word in [
+            "safe",
+            "kill",
+            "terminate",
+            "signal",
+            "stale",
+            "orphan",
+            "abandoned",
+        ] {
+            assert!(!evidence.contains(word), "{word} in {evidence}");
+        }
+    }
+
+    #[test]
     fn inspect_selects_the_exact_identity() {
         let response = suggestions(vec![
             inspect_finding(42, 1, FindingKind::Memory, "first"),
@@ -1096,6 +1239,31 @@ mod tests {
             (RejectionReason::TreeTooSmall, "tree too small"),
             (RejectionReason::TreeSpanTooShort, "tree span too short"),
             (RejectionReason::TreeCpuIncomplete, "tree CPU incomplete"),
+        ] {
+            assert_eq!(rejection_reason_text(&reason), text);
+        }
+    }
+
+    #[test]
+    fn explain_names_the_abandonment_rejection_reasons() {
+        for (reason, text) in [
+            (
+                RejectionReason::CorroborationMissing,
+                "corroboration missing",
+            ),
+            (
+                RejectionReason::LifecycleEvidenceMissing,
+                "lifecycle evidence missing",
+            ),
+            (
+                RejectionReason::RootYoungerThanFloor,
+                "root younger than floor",
+            ),
+            (RejectionReason::SupervisedRoot, "supervised root"),
+            (RejectionReason::ActiveContext, "active context"),
+            (RejectionReason::BusyDescendant, "busy descendant"),
+            (RejectionReason::AncestryUnresolved, "ancestry unresolved"),
+            (RejectionReason::HistoryTooShort, "history too short"),
         ] {
             assert_eq!(rejection_reason_text(&reason), text);
         }
@@ -1403,14 +1571,26 @@ mod tests {
 
     #[test]
     fn render_suggestions_never_mentions_actions() {
-        let response = suggestions(vec![finding(
-            42,
-            FindingKind::Memory,
-            Confidence::High,
-            "held memory",
-        )]);
+        let response = suggestions(vec![
+            finding(42, FindingKind::Memory, Confidence::High, "held memory"),
+            finding(
+                43,
+                FindingKind::Abandoned,
+                Confidence::Medium,
+                "subtree held memory while idle; review this tree",
+            ),
+        ]);
         let rendered = render_suggestions(&response, None, NOW).unwrap();
-        for word in ["safe", "kill", "terminate", "signal", "stale", "orphan"] {
+        assert!(rendered.contains("43-1-abandonment"), "{rendered}");
+        for word in [
+            "safe",
+            "kill",
+            "terminate",
+            "signal",
+            "stale",
+            "orphan",
+            "abandoned",
+        ] {
             assert!(!rendered.contains(word), "{word} in {rendered}");
         }
     }

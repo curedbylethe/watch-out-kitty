@@ -392,9 +392,11 @@ fn parse_reference(value: &str) -> Result<FindingId, String> {
         "memory" => FindingKind::Memory,
         "tree" => FindingKind::MemoryTree,
         "detached" => FindingKind::Detached,
+        "abandonment" => FindingKind::Abandoned,
         _ => {
             return Err(
-                "invalid finding reference: kind must be cpu, memory, tree or detached".to_owned(),
+                "invalid finding reference: kind must be cpu, memory, tree, detached or abandonment"
+                    .to_owned(),
             );
         }
     };
@@ -928,6 +930,7 @@ mod tests {
             FindingKind::Memory,
             FindingKind::MemoryTree,
             FindingKind::Detached,
+            FindingKind::Abandoned,
         ] {
             let id = FindingId {
                 pid: 42,
@@ -942,6 +945,17 @@ mod tests {
         let error = parse(args(&["dismiss", "42"])).unwrap_err();
         assert!(error.contains("invalid finding reference"), "{error}");
         assert!(error.contains(USAGE_MARKER), "{error}");
+    }
+
+    #[test]
+    fn abandonment_reference_is_parsed_and_rendered() {
+        let reference = parse(args(&["inspect", "42-100-abandonment"])).unwrap();
+        let id = match reference {
+            Command::Inspect { reference } => reference,
+            other => panic!("expected inspect, got {other:?}"),
+        };
+        assert_eq!(id.kind, FindingKind::Abandoned);
+        assert_eq!(id.reference(), "42-100-abandonment");
     }
 
     #[test]
@@ -1171,11 +1185,11 @@ mod tests {
             ),
             (
                 "42-5-disk",
-                "invalid finding reference: kind must be cpu, memory, tree or detached",
+                "invalid finding reference: kind must be cpu, memory, tree, detached or abandonment",
             ),
             (
                 "42-5-Memory",
-                "invalid finding reference: kind must be cpu, memory, tree or detached",
+                "invalid finding reference: kind must be cpu, memory, tree, detached or abandonment",
             ),
         ];
         for (value, message) in cases {

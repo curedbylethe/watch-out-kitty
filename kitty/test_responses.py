@@ -17,7 +17,7 @@ ABSENT = object()  # distinguishes an absent field from an explicit null
 def status_body(update=ABSENT, **overrides):
     body = {
         "kind": "status",
-        "version": 3,
+        "version": 4,
         "aggregate": {
             "timestamp_ms": 1_000,
             "cpu_usage_percent": 12.5,
@@ -36,7 +36,7 @@ def status_body(update=ABSENT, **overrides):
 def suggestions_body(findings=(), **overrides):
     body = {
         "kind": "suggestions",
-        "version": 3,
+        "version": 4,
         "evaluated_at_ms": 1_000,
         "processes_updated_at_ms": 950,
         "findings": list(findings),
@@ -121,16 +121,16 @@ class StatusDecodingTests(unittest.TestCase):
         self.assertEqual(run(raw).state, "malformed_response")
 
     def test_unavailable_error_is_warming_up_with_message(self):
-        result = run({"kind": "error", "version": 3, "code": "unavailable", "message": "no snapshot yet"})
+        result = run({"kind": "error", "version": 4, "code": "unavailable", "message": "no snapshot yet"})
         self.assertEqual(result.state, "warming_up")
         self.assertEqual(result.message, "no snapshot yet")
 
     def test_unsupported_version_error_is_protocol_mismatch(self):
-        result = run({"kind": "error", "version": 3, "code": "unsupported_version", "message": "v"})
+        result = run({"kind": "error", "version": 4, "code": "unsupported_version", "message": "v"})
         self.assertEqual(result.state, "protocol_mismatch")
 
     def test_unsupported_command_error_is_daemon_error_with_code(self):
-        result = run({"kind": "error", "version": 3, "code": "unsupported_command", "message": "m"})
+        result = run({"kind": "error", "version": 4, "code": "unsupported_command", "message": "m"})
         self.assertEqual(result.state, "daemon_error")
         self.assertEqual(result.error_code, "unsupported_command")
 
@@ -192,6 +192,28 @@ class SuggestionsDecodingTests(unittest.TestCase):
         decoded = result.value.findings[0]
         self.assertEqual(decoded.kind, "tree")
         self.assertEqual(decoded.evidence.memory, client.MemoryEvidence(latest_bytes=90, max_bytes=96))
+
+    def test_abandonment_kind_counts_once_and_ignores_evidence(self):
+        item = finding(
+            id={"pid": 7, "start_time_secs": 3, "kind": "abandonment"},
+            evidence={
+                "sample_count": 6,
+                "span_ms": 180_000,
+                "cpu": {"max_percent": 0.4, "mean_percent": 0.2, "valid_samples": 6},
+                "memory": {"latest_bytes": 90, "max_bytes": 96},
+                "abandonment": {"observed": ["parent_identity_changed"], "member_count": 3},
+            },
+        )
+        other = finding(id={"pid": 8, "start_time_secs": 3, "kind": "memory"})
+        result = run(suggestions_body([item, other]), read=read_suggestions)
+        self.assertEqual(result.state, "available")
+        decoded = result.value.findings[0]
+        self.assertEqual(decoded.kind, "abandonment")
+        self.assertEqual(decoded.evidence.memory, client.MemoryEvidence(latest_bytes=90, max_bytes=96))
+        view = types.SimpleNamespace(
+            suggestions=types.SimpleNamespace(state="available", value=result.value)
+        )
+        self.assertEqual(indicator._badge(view), "!2")
 
     def test_unknown_confidence_is_malformed(self):
         result = run(suggestions_body([finding(confidence="certain")]), read=read_suggestions)
