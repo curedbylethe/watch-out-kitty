@@ -66,7 +66,7 @@ A `dismiss_result` reply names the identity hidden from the served view. An
 `explain` reply carries the query, its resolution against the cached tick, the
 report state with its named reasons, one detector outcome per kind, and the
 disposition. A PID absent from that tick resolves as `not_observed` with no
-evaluations; `explain` before the first tick answers `unavailable`; `dismiss`
+evaluations; `explain` answers `unavailable` until suggestions are available; `dismiss`
 of an identity outside the served view answers `not_found`. A dismissed finding
 stays in the cached action state.
 
