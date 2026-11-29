@@ -430,6 +430,10 @@ fn rejection_reason_text(reason: &RejectionReason) -> String {
         RejectionReason::TooFewValidSamples => "too few valid samples".to_owned(),
         RejectionReason::SpanTooShort => "span too short".to_owned(),
         RejectionReason::MemoryBelowFloor => "memory below floor".to_owned(),
+        RejectionReason::NotARoot => "not a root".to_owned(),
+        RejectionReason::TreeTooSmall => "tree too small".to_owned(),
+        RejectionReason::TreeSpanTooShort => "tree span too short".to_owned(),
+        RejectionReason::TreeCpuIncomplete => "tree CPU incomplete".to_owned(),
         RejectionReason::CpuAboveIdleCeiling => "CPU above idle ceiling".to_owned(),
         RejectionReason::AttachmentNotDetached => "attachment not detached".to_owned(),
         RejectionReason::NoShellWrapper => "no shell wrapper in the ancestry".to_owned(),
@@ -564,8 +568,9 @@ pub fn format_age_ms(now_ms: u64, then_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_age_ms, render_close_outcome, render_close_preview, render_dismiss, render_explain,
-        render_inspect, render_status, render_suggestions, render_top,
+        format_age_ms, rejection_reason_text, render_close_outcome, render_close_preview,
+        render_dismiss, render_explain, render_inspect, render_status, render_suggestions,
+        render_top,
     };
     use syswatch_core::{
         DetectorEvaluation, Disposition, Explanation, ExplanationQuery, MemorySnapshot,
@@ -1078,6 +1083,18 @@ mod tests {
                 evaluations,
                 dispositions,
             },
+        }
+    }
+
+    #[test]
+    fn rejection_reason_text_names_every_tree_reason() {
+        for (reason, text) in [
+            (RejectionReason::NotARoot, "not a root"),
+            (RejectionReason::TreeTooSmall, "tree too small"),
+            (RejectionReason::TreeSpanTooShort, "tree span too short"),
+            (RejectionReason::TreeCpuIncomplete, "tree CPU incomplete"),
+        ] {
+            assert_eq!(rejection_reason_text(&reason), text);
         }
     }
 
