@@ -180,7 +180,7 @@ pub fn ancestry(
 }
 
 /// Validated ancestors without the 32-link cap; bounded only by scan size.
-fn full_ancestry(
+pub(crate) fn full_ancestry(
     provenance: &BTreeMap<(u32, u64), ProcessProvenance>,
     identity: (u32, u64),
 ) -> Vec<(u32, u64)> {
