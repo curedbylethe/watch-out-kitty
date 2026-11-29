@@ -87,8 +87,14 @@ never recompute findings. The reply carries finding identity, confidence,
 timestamps, explanation, and aggregate numeric evidence only; it contains no
 process names, paths, argv, or environment data. The `tree` kind describes a
 sustained idle subtree; it is advisory and never action-eligible. Its evidence
-carries aggregate counts only, with no member identities. Suppression drops
-nested `tree` findings and individual `memory` findings under a reported tree.
+carries aggregate counts only, with no member identities. The `abandonment` kind
+describes a long-lived idle tree with a corroborated parent identity change or
+parent loss. It is advisory and never action-eligible. Its evidence carries
+aggregate counts and bytes, with no member identities, names, paths, argv or
+environment data. A parent change or parent loss is evidence for review, never a
+verdict about the tree. Suppression drops nested `tree` findings, drops a tree
+whose root or ancestor has an abandonment finding, and drops individual `memory`
+findings under a reported tree.
 `wok explain <pid> [--start
 <secs>]` serves cached evaluation records as typed reasons; an explanation is
 evidence only and never authorizes a process action.
@@ -127,7 +133,7 @@ action and never authorizes one.
 
 ## Process lifecycle policy
 
-The crate does not detect stale processes and never forces termination. It requests a signal only through the action service, and only for one explicitly confirmed finding identity. Advisory findings never request one. Any future
+The crate does not declare a process stale and never forces termination. It requests a signal only through the action service, and only for one explicitly confirmed finding identity. Advisory findings never request one. Any future
 stale-process detection must use evidence. Parent PID 1 alone does not show
 that a process is abandoned. Process termination requires explicit safeguards
 and confirmation. Advisory findings describe observed evidence and never
@@ -135,7 +141,7 @@ authorize a process action. Report eligibility and action eligibility are
 separate. Report eligibility decides whether a process may appear in a read-only
 finding; action eligibility decides whether a later advisory rule may consider
 it. A finding kind declares action eligibility: only `memory` is eligible, and
-new kinds, including `tree`, default to false. Action eligibility reads no CPU,
+new kinds, including `tree` and `abandonment`, default to false. Action eligibility reads no CPU,
 memory, or lifetime signal, and unknown terminal association does not mean detached.
 A zero start time is insufficient identity for advice; `Unknown` there is not
 evidence that the process is abandoned. A preflight assessment decides only

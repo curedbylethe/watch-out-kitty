@@ -45,7 +45,7 @@ The suite cannot reach a real Kitty window. Run these checks in order, in a macO
 8. Start `wok-daemon`: the indicator shows `CPU --  RAM --`, then numbers. `cargo run -q -p syswatch-cli -- status` shows the same values.
 9. Leave one window idle for several minutes: the numbers keep changing. If they change only when you interact, record that as the repaint fallback. [Issue #80](https://github.com/curedbylethe/watch-out-kitty/issues/80) tracks this check; run it here once and do not file a duplicate.
 10. Stop the daemon while Kitty runs: the indicator shows `wok offline` without a restart. Start the daemon again: the numbers return.
-11. With a current finding, the marker shows `!N`: a `cpu`, `memory`, `detached` or `tree` finding each counts once. After the findings clear, the marker disappears. Dismiss one finding with `cargo run -q -p syswatch-cli -- dismiss <reference>` and its count drops within one sampling interval while the others still count once each. With the daemon down, no marker appears beside `wok offline`. The adapter needs no other change for the tree kind. A finding needs a process that holds at least 256 MiB, uses at most 1% CPU, and is not started from a terminal, so `yes > /dev/null` never produces one. Start a process from launchd that holds memory and sleeps, and wait about 2–3 minutes:
+11. With a current finding, the marker shows `!N`: a `cpu`, `memory`, `detached`, `tree` or `abandonment` finding each counts once. After the findings clear, the marker disappears. Dismiss one finding with `cargo run -q -p syswatch-cli -- dismiss <reference>` and its count drops within one sampling interval while the others still count once each. With the daemon down, no marker appears beside `wok offline`. The adapter needs no other change for the tree or abandonment kinds. A memory finding needs a process that holds at least 256 MiB, uses at most 1% CPU, and is not started from a terminal, so `yes > /dev/null` never produces one. Start a process from launchd that holds memory and sleeps, and wait about 2–3 minutes:
 
     ```sh
     cat > "${TMPDIR:-/tmp}/syswatch-hold.py" <<'EOF'
@@ -64,6 +64,21 @@ The suite cannot reach a real Kitty window. Run these checks in order, in a macO
     ```
 
     Check that the marker reads `!1`. Run `cargo run -q -p syswatch-cli -- suggestions`, copy the reference, dismiss it with `cargo run -q -p syswatch-cli -- dismiss <reference>`, and check the marker clears within one sampling interval. When you finish, run `launchctl remove syswatch.test`. If `launchctl list syswatch.test` shows a non-zero `LastExitStatus`, the script stopped and printed nothing: run the `python3` line above in a terminal to see the error, then stop it with Ctrl-C. If `suggestions` still reports no finding after 5 minutes, record the item as failed with that output.
+
+    For the abandonment kind, the root must be long-lived, have no controlling terminal, and show a parent identity change or the loss of its previous parent together with sustained low activity. Start a sleeper from a helper that stays alive for several scans and then exits; the sleeper's parent changes when the helper goes away. The sleeper must outlive the one-hour age floor, so give it a longer sleep than the memory sleeper:
+
+    ```sh
+    cat > "${TMPDIR:-/tmp}/syswatch-parent.py" <<'EOF'
+    import os, subprocess, time
+    subprocess.Popen(["python3", "-c", "import time; time.sleep(7200)"], start_new_session=True)
+    time.sleep(30)
+    EOF
+    launchctl submit -l syswatch.parent -- python3 "${TMPDIR:-/tmp}/syswatch-parent.py"
+    sleep 40
+    pgrep -fl "time.sleep(7200)"    # the sleeper must still be running
+    ```
+
+    Wait until the sleeper has been alive for more than an hour. Run `cargo run -q -p syswatch-cli -- suggestions`: expect an `abandonment` finding with a reference of the form `<pid>-<start>-abandonment`. Copy it and run `cargo run -q -p syswatch-cli -- inspect <reference>`; the evidence lists a parent identity change or a vanished parent and low activity across ticks, with aggregate counts rather than member identities. Dismiss it with `cargo run -q -p syswatch-cli -- dismiss <reference>` and check that the marker drops within one sampling interval. The finding is evidence for review, not proof that the tree was abandoned, and the marker offers no action. When you finish, run `launchctl remove syswatch.parent` and stop the sleeper by PID. If no `abandonment` finding appears after the wait, record the item as failed with the `suggestions` output.
 12. Start the daemon when a published release is newer than your build: the terminal prints one line, `wok-daemon: version 0.2.0 is available at https://…; set WOK_DISABLE_UPDATE_CHECK=1 to silence`, and the tab bar ends with one caret, for example `CPU 18%  RAM 42%  !2 ^`. No release exists yet, so record this item as pending the first tag.
 13. `cargo run -q -p syswatch-cli -- status` shows the same release on one line. Run `cargo run -q -p syswatch-cli -- update dismiss`: it prints `dismissed update notice for 0.2.0`. The next `status` shows no notice, and the caret leaves the tab bar within one sampling interval. Restart the daemon: both stay gone.
 14. Stop the daemon and start it with `WOK_DISABLE_UPDATE_CHECK=1`: the terminal prints nothing about a release, the tab bar never gains a caret, and `status` never carries the notice line.

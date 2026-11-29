@@ -30,11 +30,27 @@ subtrees are disjoint, so each node belongs to at most one root's subtree. It de
 observations on scan timestamps from bounded history. Evidence carries aggregate
 member and root-child counts, summed resident bytes and summed CPU; summed
 resident bytes are a plain sum, not reclaimable memory. Before the daemon serves
-suggestions, `suppress_overlaps` drops nested tree findings and individual
-memory findings under a reported tree. The detector runs on process-sampling
-ticks alongside the idle-memory and detached-context detectors; a request serves
-the cached result and never recomputes it. See [Measurement semantics](measurements.md)
+suggestions, `suppress_overlaps` drops nested tree findings, drops a tree whose
+root or ancestor has an abandonment finding, and drops individual memory
+findings under a reported tree. The detector runs on process-sampling
+ticks alongside the idle-memory, detached-context and abandonment detectors; a
+request serves the cached result and never recomputes it. See [Measurement semantics](measurements.md)
 for thresholds and evidence fields.
+
+## Abandonment detector
+
+`IdleAbandonmentDetector` in `detector.rs` also evaluates the validated forest.
+It reads parent identity transitions from bounded process history and the current
+parent identity from one scan's provenance. A candidate is a reportable root with
+no active terminal, a long-lived start time, and retained ticks spanning enough
+time. It needs a lifecycle signal: a resolved parent identity change or the loss
+of the previous parent identity. A second observed signal must corroborate it:
+sustained low CPU across the retained ticks. Signals inferred from one tick,
+such as age, detached context or lingering descendants, cannot form that pair.
+The detector never consults the idle-memory floor, so a small tree can qualify.
+It is advisory only and never action-eligible; only `memory` is. Its evidence is
+aggregate counts and bytes, with no member identities, names, paths, argv or
+environment data.
 
 ## Module map
 
@@ -45,7 +61,7 @@ for thresholds and evidence fields.
 | `crates/syswatch-core/src/provenance.rs` | Internal process provenance metadata |
 | `crates/syswatch-core/src/session.rs` | Collector advisory terminal and session evidence |
 | `crates/syswatch-core/src/config.rs` | Validated monitoring intervals |
-| `crates/syswatch-core/src/detector.rs` | Advisory idle memory, detached-context and idle-process-tree detectors |
+| `crates/syswatch-core/src/detector.rs` | Advisory idle memory, detached-context, idle-process-tree and idle-abandonment detectors |
 | `crates/syswatch-core/src/tree.rs` | Validated process forest, subtree traversal, coverage and overlap suppression |
 | `crates/syswatch-core/src/findings.rs` | Advisory findings, evidence, and cached suggestions payload |
 | `crates/syswatch-core/src/advisory.rs` | Read-only report eligibility and attachment verdicts from one scan's evidence |
@@ -60,7 +76,7 @@ for thresholds and evidence fields.
 | `crates/syswatch-core/src/preflight.rs` | Dry-run process-action assessment and preview |
 | `crates/syswatch-core/src/action.rs` | Typed action service; requests one SIGTERM after a fresh allowed preflight |
 | `crates/syswatch-core/src/alerts.rs` | Alert eligibility policy with a fixed cooldown |
-| `crates/syswatch-core/src/protocol.rs` | Protocol version 3: monitoring, dismiss and explain are read-only or non-action requests; close requests are the only action requests |
+| `crates/syswatch-core/src/protocol.rs` | Protocol version 4: monitoring, dismiss and explain are read-only or non-action requests; close requests are the only action requests |
 | `crates/syswatch-core/src/update.rs` | Release tag comparison and the one-key dismissal state file |
 | `crates/syswatch-core/examples/snapshot.rs` | One-time snapshot example |
 | `crates/syswatch-core/examples/tree_bench.rs` | Synthetic tree evaluation timing harness |
