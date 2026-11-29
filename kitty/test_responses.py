@@ -1,10 +1,12 @@
 import ast
 import json
 import os
+import types
 import unittest
 from unittest.mock import patch
 
 import wok_client as client
+import wok_indicator as indicator
 from wok_client import TransportError, read_status, read_suggestions
 
 SOCKET = "/s.sock"
@@ -174,6 +176,23 @@ class SuggestionsDecodingTests(unittest.TestCase):
         result = run(suggestions_body([item]), read=read_suggestions)
         self.assertEqual(result.value.findings[0].kind, "disk")
 
+    def test_tree_finding_keeps_text_kind_and_ignores_unknown_evidence(self):
+        item = finding(
+            id={"pid": 7, "start_time_secs": 3, "kind": "tree"},
+            evidence={
+                "sample_count": 6,
+                "span_ms": 180_000,
+                "cpu": {"max_percent": 0.4, "mean_percent": 0.2, "valid_samples": 6},
+                "memory": {"latest_bytes": 90, "max_bytes": 96},
+                "tree": {"member_count": 3, "root_children": 2},
+            },
+        )
+        result = run(suggestions_body([item]), read=read_suggestions)
+        self.assertEqual(result.state, "available")
+        decoded = result.value.findings[0]
+        self.assertEqual(decoded.kind, "tree")
+        self.assertEqual(decoded.evidence.memory, client.MemoryEvidence(latest_bytes=90, max_bytes=96))
+
     def test_unknown_confidence_is_malformed(self):
         result = run(suggestions_body([finding(confidence="certain")]), read=read_suggestions)
         self.assertEqual(result.state, "malformed_response")
@@ -181,6 +200,30 @@ class SuggestionsDecodingTests(unittest.TestCase):
     def test_suggestions_read_rejects_status_kind(self):
         result = run(status_body(), read=read_suggestions)
         self.assertEqual(result.state, "malformed_response")
+
+
+class TreeBadgeTests(unittest.TestCase):
+    def _badge(self, items, state="available"):
+        result = run(suggestions_body(findings=items), read=read_suggestions)
+        self.assertEqual(result.state, "available")
+        view = types.SimpleNamespace(
+            suggestions=types.SimpleNamespace(state=state, value=result.value)
+        )
+        return indicator._badge(view)
+
+    def test_tree_counts_once_alongside_other_kinds(self):
+        tree = finding(id={"pid": 7, "start_time_secs": 3, "kind": "tree"})
+        cpu = finding(id={"pid": 8, "start_time_secs": 4, "kind": "cpu"})
+        detached = finding(id={"pid": 9, "start_time_secs": 5, "kind": "detached"})
+        memory = finding(id={"pid": 10, "start_time_secs": 6, "kind": "memory"})
+        self.assertEqual(self._badge([tree, cpu, detached, memory]), "!4")
+
+    def test_badge_is_count_only_and_kind_agnostic(self):
+        tree = finding(id={"pid": 7, "start_time_secs": 3, "kind": "tree"})
+        cpu = finding(id={"pid": 8, "start_time_secs": 4, "kind": "cpu"})
+        self.assertEqual(self._badge([tree]), "!1")
+        self.assertEqual(self._badge([cpu]), "!1")
+        self.assertEqual(self._badge([tree], state="stale"), "!~1")
 
 
 class FreshnessTests(unittest.TestCase):
