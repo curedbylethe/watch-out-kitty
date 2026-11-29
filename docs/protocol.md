@@ -47,7 +47,7 @@ The monitoring requests, the two non-action requests, the two close requests, an
 {"kind":"suggestions","version":2,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"memory"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200}}}]}
 {"kind":"suggestions","version":2,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":43,"start_time_secs":5,"kind":"detached"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed detached context","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200},"detachment":{"run_scans":12,"corroborator":"cpu"}}}]}
 {"kind":"dismiss_result","version":2,"dismissed":{"pid":42,"start_time_secs":5,"kind":"memory"}}
-{"kind":"explain","version":2,"explanation":{"query":{"pid":42,"start_time_secs":5},"resolution":{"kind":"resolved","pid":42,"start_time_secs":5},"report":{"state":"reportable","reasons":[]},"evaluations":[{"kind":"memory","outcome":{"reported":{"confidence":"medium"}}}],"disposition":{"kind":"served","reference":"42-5-memory"}}}
+{"kind":"explain","version":2,"explanation":{"query":{"pid":42,"start_time_secs":5},"resolution":{"kind":"resolved","pid":42,"start_time_secs":5},"report":{"state":"reportable","reasons":[]},"evaluations":[{"kind":"memory","outcome":{"reported":{"confidence":"medium"}}}],"dispositions":[{"kind":"served","reference":"42-5-memory"}]}}
 {"kind":"close_preview","version":2,"assessment":{...},"process":{...}}
 {"kind":"close_result","version":2,"outcome":"sigterm_requested"}
 {"kind":"error","version":2,"code":"unsupported_version","message":"unsupported protocol version 1; this server speaks 2"}
@@ -64,11 +64,15 @@ reply contains a list, possibly empty when nothing qualified, or an unavailable
 error before enough history is collected; `findings` is never `null`.
 A `dismiss_result` reply names the identity hidden from the served view. An
 `explain` reply carries the query, its resolution against the cached tick, the
-report state with its named reasons, one detector outcome per kind, and the
-disposition. A PID absent from that tick resolves as `not_observed` with no
+report state with its named reasons, one detector outcome per kind, and one
+disposition per reported finding of that identity: `served`, `dismissed`, or
+`withheld` when the finding falls beyond the 64-finding cap. An empty
+`dispositions` list means nothing was reported. The served view is the one the
+suggestions reply carries: dismissed findings removed, then sorted and capped.
+A PID absent from that tick resolves as `not_observed` with no
 evaluations; `explain` answers `unavailable` until suggestions are available; `dismiss`
-of an identity outside the served view answers `not_found`. A dismissed finding
-stays in the cached action state.
+of an identity outside the served view, including a withheld one, answers
+`not_found`. A dismissed finding stays in the cached action state.
 
 The report state comes from the detector records of that tick. A detector that
 rejects an identity on a measurement rule before the report check contributes no

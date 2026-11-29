@@ -60,7 +60,8 @@ pub struct DetectorEvaluation {
     pub outcome: EvaluationOutcome,
 }
 
-/// Whether a finding for this identity was served, dismissed or never reported.
+/// Whether one reported finding for this identity was served, dismissed or
+/// withheld by the served view's cap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Disposition {
@@ -74,8 +75,11 @@ pub enum Disposition {
         /// Complete finding reference, `pid-start_time_secs-kind`.
         reference: String,
     },
-    /// No finding for this identity was reported.
-    NotReported,
+    /// The finding was reported but fell beyond the served suggestions cap.
+    Withheld {
+        /// Complete finding reference, `pid-start_time_secs-kind`.
+        reference: String,
+    },
 }
 
 /// Evidence-only answer to one explain request.
@@ -89,6 +93,7 @@ pub struct Explanation {
     pub report: ReportVerdict,
     /// One entry per detector, sorted by finding kind.
     pub evaluations: Vec<DetectorEvaluation>,
-    /// Served, dismissed or not reported.
-    pub disposition: Disposition,
+    /// One entry per reported finding for the resolved identity, sorted by
+    /// finding kind. Empty when no finding was reported.
+    pub dispositions: Vec<Disposition>,
 }

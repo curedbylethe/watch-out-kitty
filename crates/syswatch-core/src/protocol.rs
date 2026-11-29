@@ -1002,9 +1002,9 @@ mod tests {
                     confidence: crate::Confidence::Medium,
                 },
             }],
-            disposition: Disposition::Served {
+            dispositions: vec![Disposition::Served {
                 reference: "42-5-memory".into(),
-            },
+            }],
         }
     }
 
@@ -1088,7 +1088,7 @@ mod tests {
         let json = encode_line(&explained).unwrap();
         assert_eq!(
             json,
-            r#"{"kind":"explain","version":2,"explanation":{"query":{"pid":42,"start_time_secs":5},"resolution":{"kind":"resolved","pid":42,"start_time_secs":5},"report":{"state":"reportable","reasons":[]},"evaluations":[{"kind":"memory","outcome":{"reported":{"confidence":"medium"}}}],"disposition":{"kind":"served","reference":"42-5-memory"}}}"#
+            r#"{"kind":"explain","version":2,"explanation":{"query":{"pid":42,"start_time_secs":5},"resolution":{"kind":"resolved","pid":42,"start_time_secs":5},"report":{"state":"reportable","reasons":[]},"evaluations":[{"kind":"memory","outcome":{"reported":{"confidence":"medium"}}}],"dispositions":[{"kind":"served","reference":"42-5-memory"}]}}"#
         );
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), explained);
     }

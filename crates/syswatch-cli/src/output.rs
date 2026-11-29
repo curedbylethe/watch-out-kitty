@@ -288,17 +288,25 @@ pub fn render_explain(response: &Response, now_ms: u64) -> Result<String, String
             outcome_text(&evaluation.outcome)
         ));
     }
-    lines.push(match &explanation.disposition {
-        Disposition::Served { reference } => format!(
-            "disposition: served {}",
-            report::sanitize_field(reference, 64)
-        ),
-        Disposition::Dismissed { reference } => format!(
-            "disposition: dismissed {}",
-            report::sanitize_field(reference, 64)
-        ),
-        Disposition::NotReported => "disposition: not reported".to_owned(),
-    });
+    if explanation.dispositions.is_empty() {
+        lines.push("disposition: not reported".to_owned());
+    }
+    for disposition in &explanation.dispositions {
+        lines.push(match disposition {
+            Disposition::Served { reference } => format!(
+                "disposition: served {}",
+                report::sanitize_field(reference, 64)
+            ),
+            Disposition::Dismissed { reference } => format!(
+                "disposition: dismissed {}",
+                report::sanitize_field(reference, 64)
+            ),
+            Disposition::Withheld { reference } => format!(
+                "disposition: withheld {} (beyond the suggestions cap)",
+                report::sanitize_field(reference, 64)
+            ),
+        });
+    }
     lines.push(
         "Review suggestion only, not proof of abandonment or permission to terminate.".to_owned(),
     );
@@ -987,7 +995,7 @@ mod tests {
         resolution: Resolution,
         report: ReportVerdict,
         evaluations: Vec<DetectorEvaluation>,
-        disposition: Disposition,
+        dispositions: Vec<Disposition>,
     ) -> Response {
         Response::Explain {
             version: PROTOCOL_VERSION,
@@ -996,7 +1004,7 @@ mod tests {
                 resolution,
                 report,
                 evaluations,
-                disposition,
+                dispositions,
             },
         }
     }
@@ -1014,7 +1022,7 @@ mod tests {
                 reasons: vec![ReportReason::UnverifiableIdentity],
             },
             Vec::new(),
-            Disposition::NotReported,
+            Vec::new(),
         );
         assert_eq!(
             render_explain(&reply, NOW).unwrap(),
@@ -1058,9 +1066,14 @@ mod tests {
                     },
                 },
             ],
-            Disposition::Served {
-                reference: "42-1700000000-detached".to_owned(),
-            },
+            vec![
+                Disposition::Withheld {
+                    reference: "42-1700000000-cpu".to_owned(),
+                },
+                Disposition::Served {
+                    reference: "42-1700000000-detached".to_owned(),
+                },
+            ],
         );
         assert_eq!(
             render_explain(&reply, NOW).unwrap(),
@@ -1070,6 +1083,7 @@ mod tests {
                 "report: reportable; reasons: monitor process, ancestry incomplete\n",
                 "detector: cpu -> rejected (too few valid samples)\n",
                 "detector: detached -> reported (medium)\n",
+                "disposition: withheld 42-1700000000-cpu (beyond the suggestions cap)\n",
                 "disposition: served 42-1700000000-detached\n",
                 "Review suggestion only, not proof of abandonment or permission to terminate."
             )
@@ -1089,7 +1103,7 @@ mod tests {
                 reasons: Vec::new(),
             },
             Vec::new(),
-            Disposition::NotReported,
+            Vec::new(),
         );
         let rendered = render_explain(&reply, NOW).unwrap();
         assert!(

@@ -5,11 +5,12 @@ use syswatch_core::advisory::ReportState;
 use syswatch_core::explain::{
     DetectorEvaluation, Disposition, Explanation, ExplanationQuery, ReportVerdict, Resolution,
 };
+use syswatch_core::protocol::MAX_SUGGESTIONS;
 use syswatch_core::provenance::ProcessProvenance;
 use syswatch_core::update::{self, Version};
 use syswatch_core::{
     AdvisoryFinding, AggregateSnapshot, AlertEvent, AlertPolicy, EvaluationRecord, FindingId,
-    HistoryLimits, ProcessSnapshot, SuggestionsSnapshot, SystemSnapshot, UpdateNotice,
+    HistoryLimits, ProcessSnapshot, SuggestionsSnapshot, SystemSnapshot, UpdateNotice, findings,
 };
 
 use crate::{dismissal::DismissedFindings, sampler::ProcessScan};
@@ -75,17 +76,22 @@ impl LatestSnapshot {
         self.dismissed.dismiss(id);
     }
 
+    /// The suggestions view the wire serves: dismissed findings removed, then
+    /// sorted and capped exactly as the suggestions reply is.
+    fn served_view(&self) -> Option<SuggestionsSnapshot> {
+        let mut visible = self.processes.as_ref()?.suggestions.clone()?;
+        visible
+            .findings
+            .retain(|finding| !self.dismissed.is_dismissed(&finding.id));
+        findings::sort(&mut visible.findings);
+        visible.findings.truncate(MAX_SUGGESTIONS);
+        Some(visible)
+    }
+
     /// Whether this exact identity is in the served suggestions view.
     pub fn served(&self, id: &FindingId) -> bool {
-        self.processes
-            .as_ref()
-            .and_then(|scan| scan.suggestions.as_ref())
-            .is_some_and(|suggestions| {
-                suggestions
-                    .findings
-                    .iter()
-                    .any(|finding| &finding.id == id && !self.dismissed.is_dismissed(&finding.id))
-            })
+        self.served_view()
+            .is_some_and(|view| view.findings.iter().any(|finding| &finding.id == id))
     }
 
     /// Builds an explanation from the cached tick only. No sampling, no
@@ -150,32 +156,35 @@ impl LatestSnapshot {
             }
             evaluations.sort_by_key(|entry| entry.kind);
         }
-        let disposition = match &resolution {
-            Resolution::Resolved {
-                start_time_secs: start,
-                ..
-            } => {
-                let reported = scan.suggestions.as_ref().and_then(|suggestions| {
-                    suggestions
-                        .findings
-                        .iter()
-                        .find(|finding| {
-                            finding.id.pid == pid && finding.id.start_time_secs == *start
-                        })
-                        .map(|finding| finding.id)
+        let mut dispositions = Vec::new();
+        if let Resolution::Resolved {
+            start_time_secs: start,
+            ..
+        } = &resolution
+        {
+            let served = self.served_view();
+            let mut reported: Vec<FindingId> = scan
+                .suggestions
+                .iter()
+                .flat_map(|suggestions| &suggestions.findings)
+                .map(|finding| finding.id)
+                .filter(|id| id.pid == pid && id.start_time_secs == *start)
+                .collect();
+            reported.sort_by_key(|id| id.kind);
+            for id in reported {
+                let reference = id.reference();
+                dispositions.push(if self.dismissed.is_dismissed(&id) {
+                    Disposition::Dismissed { reference }
+                } else if served
+                    .as_ref()
+                    .is_some_and(|view| view.findings.iter().any(|finding| finding.id == id))
+                {
+                    Disposition::Served { reference }
+                } else {
+                    Disposition::Withheld { reference }
                 });
-                match reported {
-                    Some(id) if self.dismissed.is_dismissed(&id) => Disposition::Dismissed {
-                        reference: id.reference(),
-                    },
-                    Some(id) => Disposition::Served {
-                        reference: id.reference(),
-                    },
-                    None => Disposition::NotReported,
-                }
             }
-            _ => Disposition::NotReported,
-        };
+        }
 
         Some(Explanation {
             query: ExplanationQuery {
@@ -185,7 +194,7 @@ impl LatestSnapshot {
             resolution,
             report: ReportVerdict { state, reasons },
             evaluations,
-            disposition,
+            dispositions,
         })
     }
 
@@ -239,23 +248,13 @@ impl LatestSnapshot {
         })
     }
 
-    /// Serves the cached suggestions without dismissed findings. The raw scan
-    /// keeps every finding. A notice is served unless the durable dismissal is
+    /// Serves the cached suggestions without dismissed findings, sorted and
+    /// capped as the wire reply is. The raw scan keeps every finding. A notice is served unless the durable dismissal is
     /// at least as new as it.
     pub fn cached(&self) -> Cached {
         Cached {
             snapshot: self.snapshot(),
-            suggestions: self
-                .processes
-                .as_ref()
-                .and_then(|scan| scan.suggestions.as_ref())
-                .map(|suggestions| {
-                    let mut visible = suggestions.clone();
-                    visible
-                        .findings
-                        .retain(|finding| !self.dismissed.is_dismissed(&finding.id));
-                    visible
-                }),
+            suggestions: self.served_view(),
             update: self
                 .update
                 .clone()
@@ -583,10 +582,10 @@ mod tests {
             reported_record(id).outcome
         );
         assert_eq!(
-            explanation.disposition,
-            Disposition::Served {
+            explanation.dispositions,
+            vec![Disposition::Served {
                 reference: id.reference()
-            }
+            }]
         );
         assert!(latest.served(&id));
     }
@@ -603,10 +602,10 @@ mod tests {
         latest.dismiss(id);
         let explanation = latest.explanation(42, Some(1)).unwrap();
         assert_eq!(
-            explanation.disposition,
-            Disposition::Dismissed {
+            explanation.dispositions,
+            vec![Disposition::Dismissed {
                 reference: id.reference()
-            }
+            }]
         );
         assert!(!latest.served(&id));
         assert_eq!(latest.action_state().unwrap().findings.len(), 1);
@@ -623,7 +622,57 @@ mod tests {
         let explanation = latest.explanation(99, None).unwrap();
         assert_eq!(explanation.resolution, Resolution::NotObserved);
         assert!(explanation.evaluations.is_empty());
-        assert_eq!(explanation.disposition, Disposition::NotReported);
+        assert!(explanation.dispositions.is_empty());
+    }
+
+    #[test]
+    fn explain_and_dismiss_follow_the_capped_served_view() {
+        let count = syswatch_core::protocol::MAX_SUGGESTIONS as u32 + 1;
+        let mut latest = LatestSnapshot::default();
+        latest.set_processes(scan(
+            (1..=count).map(|pid| process(pid, 1)).collect(),
+            (1..=count).map(|pid| finding(pid, 1)).collect(),
+        ));
+        let last = finding(count, 1).id;
+        assert_eq!(
+            latest.cached().suggestions.unwrap().findings.len(),
+            syswatch_core::protocol::MAX_SUGGESTIONS
+        );
+        assert!(!latest.served(&last));
+        assert_eq!(
+            latest.explanation(count, None).unwrap().dispositions,
+            vec![Disposition::Withheld {
+                reference: last.reference()
+            }]
+        );
+
+        // Dismissing a served finding brings the withheld one into view.
+        latest.dismiss(finding(1, 1).id);
+        assert!(latest.served(&last));
+    }
+
+    #[test]
+    fn each_finding_of_one_identity_has_its_own_disposition() {
+        let cpu = finding(42, 1);
+        let mut memory = finding(42, 1);
+        memory.id.kind = FindingKind::Memory;
+        let mut latest = LatestSnapshot::default();
+        latest.set_processes(scan(
+            vec![process(42, 1)],
+            vec![cpu.clone(), memory.clone()],
+        ));
+        latest.dismiss(cpu.id);
+        assert_eq!(
+            latest.explanation(42, Some(1)).unwrap().dispositions,
+            vec![
+                Disposition::Dismissed {
+                    reference: cpu.id.reference()
+                },
+                Disposition::Served {
+                    reference: memory.id.reference()
+                },
+            ]
+        );
     }
 
     #[test]
