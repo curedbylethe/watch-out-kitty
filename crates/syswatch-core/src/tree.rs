@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::eligibility::{MAX_ANCESTRY_DEPTH, SYSTEM_UID_THRESHOLD, is_terminal_program};
+use crate::history::{ProcessHistory, ProcessObservation, ProcessRecord};
 use crate::provenance::{ParentContext, ProcessProvenance};
 use crate::session::{SessionEvidence, TerminalEvidence};
 
@@ -39,6 +40,132 @@ pub struct TreeMembers {
     pub root_children: u32,
     /// True when every member has a reported valid CPU sample.
     pub cpu_valid: bool,
+}
+
+/// One aligned tree observation from a single scan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeTick {
+    /// Scan timestamp in milliseconds.
+    pub timestamp_ms: u64,
+    /// Number of covered members observed at this tick.
+    pub member_count: u32,
+    /// Summed resident bytes; never de-duplicated across members.
+    pub summed_rss_bytes: u64,
+    /// Summed CPU percentage, or `None` when any member lacks a finite sample.
+    pub summed_cpu_percent: Option<f32>,
+}
+
+/// Stability-truncated tree observations derived from bounded history.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeCoverage {
+    /// Aligned ticks in ascending timestamp order.
+    pub ticks: Vec<TreeTick>,
+    /// Ticks where every covered member had a finite CPU sample.
+    pub valid_cpu_ticks: usize,
+    /// Span from the first to the last tick, in milliseconds.
+    pub span_ms: u64,
+    /// Timestamp of the last tick, in milliseconds.
+    pub latest_ms: u64,
+}
+
+// shortcut: membership is derived from `first_seen_ms`/`disappeared_at_ms`, not
+// recomputed per tick; an identity that is silently reparented without leaving the
+// sample is not detected. Upgrade when a per-tick parentage history exists.
+
+/// Joins retained observations of the current member set on `timestamp_ms`.
+///
+/// The window starts at the newest member's first scan and ends before the
+/// earliest member exit. Identities absent from history are not covered.
+/// Returns `None` when fewer than two stable ticks survive.
+pub fn coverage(
+    history: &ProcessHistory,
+    members: &[(u32, u64)],
+    now_ms: u64,
+) -> Option<TreeCoverage> {
+    let records: BTreeMap<(u32, u64), &ProcessRecord> = members
+        .iter()
+        .filter_map(|&identity| Some((identity, history.get(identity)?)))
+        .collect();
+    let anchor = records
+        .iter()
+        .max_by(|(_, a), (_, b)| a.observations().len().cmp(&b.observations().len()))?;
+    let anchor_id = *anchor.0;
+
+    let join_ms = records.values().map(|record| record.first_seen_ms).max()?;
+    let exit_ms = records
+        .values()
+        .filter_map(|record| record.disappeared_at_ms)
+        .min();
+
+    let samples: BTreeMap<(u32, u64), BTreeMap<u64, &ProcessObservation>> = records
+        .iter()
+        .map(|(&identity, record)| {
+            let by_time = record
+                .observations()
+                .iter()
+                .map(|observation| (observation.timestamp_ms, observation))
+                .collect();
+            (identity, by_time)
+        })
+        .collect();
+
+    let mut ticks = Vec::new();
+    let mut valid_cpu_ticks = 0;
+    for observation in records[&anchor_id]
+        .observations()
+        .iter()
+        .filter(|observation| observation.timestamp_ms <= now_ms)
+    {
+        let timestamp_ms = observation.timestamp_ms;
+        if timestamp_ms < join_ms || exit_ms.is_some_and(|end| timestamp_ms >= end) {
+            continue;
+        }
+
+        let mut member_count = 0_u32;
+        let mut summed_rss_bytes = 0_u64;
+        let mut summed_cpu = Some(0.0_f32);
+        for by_time in samples.values() {
+            let Some(sample) = by_time.get(&timestamp_ms) else {
+                // A member with no sample for this tick is not observed, so the
+                // tick's CPU total is incomplete.
+                summed_cpu = None;
+                continue;
+            };
+            member_count += 1;
+            summed_rss_bytes = summed_rss_bytes.saturating_add(sample.memory_bytes);
+            match sample.cpu_usage_percent {
+                Some(cpu) if cpu.is_finite() => {
+                    if let Some(total) = summed_cpu.as_mut() {
+                        *total += cpu;
+                    }
+                }
+                _ => summed_cpu = None,
+            }
+        }
+        let summed_cpu_percent = summed_cpu.filter(|total| total.is_finite());
+        if summed_cpu_percent.is_some() {
+            valid_cpu_ticks += 1;
+        }
+        ticks.push(TreeTick {
+            timestamp_ms,
+            member_count,
+            summed_rss_bytes,
+            summed_cpu_percent,
+        });
+    }
+
+    if ticks.len() < 2 {
+        return None;
+    }
+    let first_ms = ticks[0].timestamp_ms;
+    let latest_ms = ticks.last().expect("at least two ticks").timestamp_ms;
+    let span_ms = latest_ms.saturating_sub(first_ms);
+    Some(TreeCoverage {
+        ticks,
+        valid_cpu_ticks,
+        span_ms,
+        latest_ms,
+    })
 }
 
 /// Returns validated ancestors, nearest first, without crossing an
@@ -308,6 +435,134 @@ mod tests {
 
     fn user(pid: u32, start: u64, parent: ParentContext) -> ProcessProvenance {
         provenance(pid, start, Some(501), parent, "worker")
+    }
+
+    use crate::history::{HistoryLimits, ProcessHistory};
+    use crate::snapshot::ProcessSnapshot;
+
+    fn snapshot(pid: u32, cpu: f32, memory: u64) -> ProcessSnapshot {
+        ProcessSnapshot {
+            pid,
+            parent_pid: None,
+            name: "worker".into(),
+            cpu_usage_percent: cpu,
+            memory_bytes: memory,
+            start_time_secs: 1,
+        }
+    }
+
+    fn record(
+        history: &mut ProcessHistory,
+        timestamp_ms: u64,
+        pids: &[u32],
+        cpu: f32,
+        memory: u64,
+    ) {
+        let processes: Vec<_> = pids.iter().map(|&pid| snapshot(pid, cpu, memory)).collect();
+        history.record_scan(timestamp_ms, &processes);
+    }
+
+    const COVERAGE_TIMES: [u64; 7] = [0, 1, 24_001, 48_001, 72_001, 96_001, 120_001];
+
+    fn seven_members() -> Vec<(u32, u64)> {
+        (10..=16).map(|pid| (pid, 1)).collect()
+    }
+
+    #[test]
+    fn stable_tree_yields_full_coverage() {
+        let members = seven_members();
+        let mut history = ProcessHistory::new();
+        for &time in &COVERAGE_TIMES {
+            record(&mut history, time, &[10, 11, 12, 13, 14, 15, 16], 0.5, 100);
+        }
+
+        let covered = coverage(&history, &members, 120_001).expect("stable coverage");
+        assert_eq!(covered.ticks.len(), 7);
+        assert_eq!(covered.valid_cpu_ticks, 6);
+        assert_eq!(covered.span_ms, 120_001);
+        assert_eq!(covered.latest_ms, 120_001);
+        for tick in &covered.ticks {
+            assert_eq!(tick.member_count, 7);
+            assert_eq!(tick.summed_rss_bytes, 700);
+        }
+        assert_eq!(covered.ticks[0].summed_cpu_percent, None);
+        assert!(
+            covered.ticks[1..]
+                .iter()
+                .all(|tick| tick.summed_cpu_percent == Some(3.5))
+        );
+    }
+
+    #[test]
+    fn child_joining_mid_window_truncates_coverage() {
+        let members = seven_members();
+        let mut history = ProcessHistory::new();
+        for &time in &COVERAGE_TIMES {
+            let pids = if time < 48_001 {
+                vec![10, 11, 12, 13, 14, 15]
+            } else {
+                vec![10, 11, 12, 13, 14, 15, 16]
+            };
+            record(&mut history, time, &pids, 0.5, 100);
+        }
+
+        let covered = coverage(&history, &members, 120_001).expect("coverage after join");
+        let times: Vec<_> = covered.ticks.iter().map(|tick| tick.timestamp_ms).collect();
+        assert_eq!(times, vec![48_001, 72_001, 96_001, 120_001]);
+        assert_eq!(covered.ticks[0].summed_cpu_percent, None);
+        assert_eq!(covered.valid_cpu_ticks, 3);
+    }
+
+    #[test]
+    fn child_exiting_mid_window_truncates_coverage() {
+        let members = seven_members();
+        let mut history = ProcessHistory::new();
+        for &time in &COVERAGE_TIMES {
+            let pids = if time <= 72_001 {
+                vec![10, 11, 12, 13, 14, 15, 16]
+            } else {
+                vec![10, 11, 12, 13, 14, 15]
+            };
+            record(&mut history, time, &pids, 0.5, 100);
+        }
+
+        let covered = coverage(&history, &members, 120_001).expect("coverage after exit");
+        let times: Vec<_> = covered.ticks.iter().map(|tick| tick.timestamp_ms).collect();
+        assert_eq!(times, vec![0, 1, 24_001, 48_001, 72_001]);
+        assert_eq!(covered.latest_ms, 72_001);
+        assert_eq!(covered.span_ms, 72_001);
+        assert_eq!(covered.valid_cpu_ticks, 4);
+    }
+
+    #[test]
+    fn coverage_never_exceeds_history_observation_limit() {
+        let members = vec![(10, 1), (11, 1)];
+        let mut history = ProcessHistory::new();
+        for index in 0..100_u64 {
+            record(&mut history, index * 5_000, &[10, 11], 0.25, 100);
+        }
+
+        let covered = coverage(&history, &members, 99 * 5_000).expect("bounded coverage");
+        assert!(covered.ticks.len() <= HistoryLimits::default().max_observations_per_process);
+        assert_eq!(
+            covered.ticks.len(),
+            HistoryLimits::default().max_observations_per_process
+        );
+    }
+
+    #[test]
+    fn cold_first_sample_counts_tick_without_cpu() {
+        let members = vec![(10, 1), (11, 1)];
+        let mut history = ProcessHistory::new();
+        record(&mut history, 0, &[10, 11], 2.0, 100);
+        record(&mut history, 5_000, &[10, 11], 2.0, 100);
+
+        let covered = coverage(&history, &members, 5_000).expect("coverage with cold sample");
+        assert_eq!(covered.ticks.len(), 2);
+        assert_eq!(covered.ticks[0].timestamp_ms, 0);
+        assert_eq!(covered.ticks[0].summed_cpu_percent, None);
+        assert_eq!(covered.ticks[1].summed_cpu_percent, Some(4.0));
+        assert_eq!(covered.valid_cpu_ticks, 1);
     }
 
     #[test]
