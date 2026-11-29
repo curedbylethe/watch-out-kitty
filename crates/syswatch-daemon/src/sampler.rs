@@ -6,7 +6,8 @@ use syswatch_core::session::SessionEvidence;
 use syswatch_core::{
     AggregateSnapshot, Collector, DetachedContextDetector, Detector, DetectorConfig,
     EvaluationView, IdleAbandonmentDetector, IdleMemoryDetector, IdleProcessTreeDetector,
-    ProcessHistory, ProcessSnapshot, SuggestionsSnapshot, eligibility::monitor_identity, findings,
+    ProcessHistory, ProcessSnapshot, ResolveCache, SuggestionsSnapshot,
+    eligibility::monitor_identity, findings,
 };
 
 /// Number of detectors in the sampling array; also bounds the explain cache.
@@ -39,6 +40,7 @@ pub trait Sampler {
 pub struct LiveSampler {
     collector: Collector,
     history: ProcessHistory,
+    resolve_cache: ResolveCache,
     detector_config: DetectorConfig,
     started_at_ms: Option<u64>,
     scans: u64,
@@ -49,6 +51,7 @@ impl LiveSampler {
         Ok(Self {
             collector: Collector::new().map_err(|error| error.to_string())?,
             history: ProcessHistory::new(),
+            resolve_cache: ResolveCache::new(),
             detector_config: DetectorConfig::default(),
             started_at_ms: None,
             scans: 0,
@@ -76,6 +79,18 @@ impl Sampler for LiveSampler {
         self.scans = self.scans.saturating_add(1);
         let provenance = self.collector.provenance().clone();
         let session_evidence = self.collector.session_evidence().clone();
+        self.resolve_cache.clear();
+        let observations: BTreeMap<_, _> = provenance
+            .iter()
+            .filter_map(|(identity, provenance)| {
+                provenance
+                    .executable
+                    .as_ref()
+                    .map(|path| (*identity, self.resolve_cache.observe(path)))
+            })
+            .collect();
+        self.history
+            .observe_executables(observed_at_ms, &observations);
         let monitor = monitor_identity(&provenance);
         // Every tick, so a detached run accumulates during warm-up too.
         let assessments: BTreeMap<_, _> = processes
@@ -236,5 +251,27 @@ mod tests {
                 .any(|record| record.kind == FindingKind::Abandoned)
         );
         assert_eq!(scan.report.len(), scan.processes.len());
+    }
+
+    #[test]
+    fn live_sampler_observes_executables_for_identities_with_paths() {
+        let mut sampler = LiveSampler::new().unwrap();
+        let scan = sampler.refresh_processes();
+        let with_paths: Vec<_> = scan
+            .provenance
+            .iter()
+            .filter(|(_, provenance)| provenance.executable.is_some())
+            .map(|(identity, _)| *identity)
+            .collect();
+        assert!(!with_paths.is_empty());
+
+        for identity in with_paths {
+            let executable = sampler
+                .history()
+                .get(identity)
+                .and_then(syswatch_core::ProcessRecord::executable)
+                .unwrap_or_else(|| panic!("identity {identity:?} has no executable record"));
+            assert_eq!(executable.first_observed_ms, scan.observed_at_ms);
+        }
     }
 }
