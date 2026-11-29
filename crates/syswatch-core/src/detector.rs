@@ -1031,7 +1031,7 @@ impl Detector for ExecutableGenerationDetector {
         config: &DetectorConfig,
     ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
         let identities: BTreeSet<_> = view.provenance.keys().copied().collect();
-        let mut groups: BTreeMap<(String, Option<u32>), GenerationGroup> = BTreeMap::new();
+        let mut groups: BTreeMap<(String, u32), GenerationGroup> = BTreeMap::new();
         let mut assessments = BTreeMap::new();
         for &identity in &identities {
             let Some(record) = view.history.get(identity) else {
@@ -1068,7 +1068,9 @@ impl Detector for ExecutableGenerationDetector {
             let Some(numbers) = generation_version_numbers(version) else {
                 continue;
             };
-            let owner_uid = view.provenance[&identity].owner_uid;
+            let Some(owner_uid) = view.provenance[&identity].owner_uid else {
+                continue;
+            };
             let label = sanitize_generation_version(version).unwrap_or_default();
             groups
                 .entry((executable.family_key.clone(), owner_uid))
@@ -1159,7 +1161,10 @@ impl Detector for ExecutableGenerationDetector {
                 ));
                 continue;
             }
-            let owner_uid = view.provenance[&identity].owner_uid;
+            let Some(owner_uid) = view.provenance[&identity].owner_uid else {
+                records.push(reject(RejectionReason::FamilyUnresolved, Some(newest_ms)));
+                continue;
+            };
             let group = groups.get(&(executable.family_key.clone(), owner_uid));
             let Some((newest_numbers, newer_version)) =
                 group.and_then(|group| group.versions.last_key_value())
@@ -1412,7 +1417,7 @@ impl Detector for DuplicateWorkerDetector {
         config: &DetectorConfig,
     ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
         // family_key is the program_key/install_key pair from STAGE-01.
-        type GroupKey = (String, WorkerRole, Option<u32>, WorkerSupervisor);
+        type GroupKey = (String, WorkerRole, u32, WorkerSupervisor);
 
         let identities: BTreeSet<_> = view.provenance.keys().copied().collect();
         let mut groups: BTreeMap<GroupKey, Vec<WorkerCandidate>> = BTreeMap::new();
@@ -1477,6 +1482,13 @@ impl Detector for DuplicateWorkerDetector {
                 );
                 continue;
             }
+            let Some(owner_uid) = row.owner_uid else {
+                rejections.insert(
+                    identity,
+                    (Some(newest_ms), RejectionReason::FamilyUnresolved),
+                );
+                continue;
+            };
             let interactive = view
                 .session
                 .get(&identity)
@@ -1578,7 +1590,7 @@ impl Detector for DuplicateWorkerDetector {
                     // family_key already joins program_key and install_key.
                     executable.family_key.clone(),
                     role,
-                    row.owner_uid,
+                    owner_uid,
                     bucket,
                 ))
                 .or_default()
@@ -4282,6 +4294,20 @@ mod tests {
         }
 
         #[test]
+        fn unknown_owners_cannot_trigger_generation() {
+            let (h, mut rows, s) = fixture();
+            for row in rows.values_mut() {
+                row.owner_uid = None;
+            }
+            let (findings, records) = evaluate(&h, &rows, &s, NOW_MS);
+            assert!(findings.is_empty());
+            assert_eq!(
+                rejection(&records, OLDER),
+                Some(&RejectionReason::FamilyUnresolved)
+            );
+        }
+
+        #[test]
         fn unverifiable_newer_identity_cannot_trigger_generation() {
             let members = [OLDER, (NEWER.0, 0)];
             let h = history(&members, &idle_ticks(families()));
@@ -4622,6 +4648,20 @@ mod tests {
                 rows(&MEMBERS, &[501; 3], parent_of(SUPERVISOR)),
                 sessions(&MEMBERS, &[Some(1); 3], &[Some(0); 3]),
             )
+        }
+
+        #[test]
+        fn unknown_owners_cannot_form_worker_group() {
+            let (h, mut rows, s) = fixture();
+            for row in rows.values_mut() {
+                row.owner_uid = None;
+            }
+            let (findings, records) = evaluate_worker(&h, &rows, &s);
+            assert!(findings.is_empty());
+            assert_eq!(
+                rejection(&records, MEMBERS[0]),
+                Some(&RejectionReason::FamilyUnresolved)
+            );
         }
 
         #[test]
