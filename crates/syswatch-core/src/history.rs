@@ -68,6 +68,25 @@ mod tests {
     }
 
     #[test]
+    fn transition_does_not_use_unverified_or_stale_parent_identity() {
+        for parent_start in [0, 1] {
+            let mut history = ProcessHistory::new();
+            history.record_scan(100, &[process(50, parent_start, "parent", 0.0, 20)]);
+            history.record_scan(200, &[]);
+            let mut child = process(7, 10, "child", 0.0, 20);
+            child.parent_pid = Some(50);
+            let mut scan = vec![child.clone()];
+            if parent_start == 0 {
+                scan.push(process(50, parent_start, "parent", 0.0, 20));
+            }
+            history.record_scan(300, &scan);
+            child.parent_pid = Some(1);
+            history.record_scan(400, &[child]);
+            assert_eq!(history.get((7, 10)).unwrap().previous_parent_identity, None);
+        }
+    }
+
+    #[test]
     fn missing_parent_does_not_record_transition() {
         let mut history = ProcessHistory::new();
         let mut worker = process(7, 10, "worker", 0.0, 20);
