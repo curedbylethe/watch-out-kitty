@@ -20,7 +20,7 @@ domain stops at `cpu`, `memory`, `tree`, `detached` and `abandonment`. Changes t
 required fields, field meanings, or command behavior require a bump; a new
 finding kind is a required-field domain change, so adding `detached` raised the
 version to 2, adding `tree` raised it to 3, adding `abandonment` raised it to 4,
-and adding `generation` raised it to 5. The `generation` evidence field is
+and adding `generation` and `worker` raised it to 5. The `generation` evidence field is
 additive on its own; the kind domain requires the bump.
 
 A `status` reply also carries `build_version`, and `update` with `latest_version`
@@ -62,9 +62,10 @@ The monitoring requests, the two non-action requests, the two close requests, an
 {"kind":"error","version":5,"code":"unavailable","message":"process data has not been collected yet"}
 {"kind":"error","version":5,"code":"unavailable","message":"suggestions are not available until enough process history has been collected"}
 {"kind":"error","version":5,"code":"not_found","message":"finding 42-1700000000-memory is not among the current advisory findings"}
+{"kind":"suggestions","version":5,"evaluated_at_ms":1700003600000,"processes_updated_at_ms":1700003599000,"findings":[{"id":{"pid":42,"start_time_secs":1700000000,"kind":"generation"},"confidence":"high","observed_at_ms":1700003599000,"explanation":"pid 42 observed version 2.1.330 while version 2.1.332 was observed in the same scan; idle across 6 observations over 120 s at age 3720 s; review this older generation","evidence":{"sample_count":7,"span_ms":120000,"cpu":{"max_percent":0.1,"mean_percent":0.1,"valid_samples":6},"memory":{"latest_bytes":20480,"max_bytes":20480},"generation":{"older_version":"2.1.330","newer_version":"2.1.332","version_recognized":true,"observed_versions":2,"newer_generation_seen":true,"executable_missing":false,"executable_replaced":false,"age_secs":3720,"idle_ticks":6}}}]}
+{"kind":"suggestions","version":5,"evaluated_at_ms":1700003600000,"processes_updated_at_ms":1700003599000,"findings":[{"id":{"pid":42,"start_time_secs":1700000000,"kind":"worker"},"confidence":"high","observed_at_ms":1700003599000,"explanation":"Three idle workers share a supervisor; review this group","evidence":{"sample_count":7,"span_ms":120000,"worker":{"peer_count":3,"idle_peers":3,"shared_supervisor":true,"shared_session":true,"role":"daemon","observed_span_ms":120000}}}]}
 ```
 
-{"kind":"suggestions","version":5,"evaluated_at_ms":1700003600000,"processes_updated_at_ms":1700003599000,"findings":[{"id":{"pid":42,"start_time_secs":1700000000,"kind":"generation"},"confidence":"high","observed_at_ms":1700003599000,"explanation":"pid 42 observed version 2.1.330 while version 2.1.332 was observed in the same scan; idle across 6 observations over 120 s at age 3720 s; review this older generation","evidence":{"sample_count":7,"span_ms":120000,"cpu":{"max_percent":0.1,"mean_percent":0.1,"valid_samples":6},"memory":{"latest_bytes":20480,"max_bytes":20480},"generation":{"older_version":"2.1.330","newer_version":"2.1.332","version_recognized":true,"observed_versions":2,"newer_generation_seen":true,"executable_missing":false,"executable_replaced":false,"age_secs":3720,"idle_ticks":6}}}]}
 
 The `abandonment` finding uses the same identity, confidence, timestamp,
 explanation and aggregate fields as the other kinds. Its reference is
@@ -95,6 +96,12 @@ meets the generation gates, never proof that a process is stale. The block carri
 no names, paths, argv, environment data or symlink targets. The kind is advisory
 only and never action-eligible.
 
+The `worker` finding uses reference `<pid>-<start_time_secs>-worker`. Its
+`worker` evidence block contains `peer_count`, `idle_peers`,
+`shared_supervisor`, `shared_session`, `role` and `observed_span_ms`. It carries
+aggregate evidence, not peer identities. The kind is advisory and never
+action-eligible.
+
 Suggestions contain at most 64 findings, sorted by finding identity and then
 observation time. The existing per-user socket permissions apply. A suggestions
 reply contains a list, possibly empty when nothing qualified, or an unavailable
@@ -109,7 +116,7 @@ suggestions reply carries: dismissed findings removed, then sorted and capped.
 A query that does not resolve to one process (`not_observed`,
 `start_time_mismatch` or `ambiguous`) carries `"report":null` and
 `"evaluations":null`, because no assessment happened. The daemon stores at most
-4,096 evaluation records per tick, four per identity in identity order; a
+6,144 evaluation records per tick, six per identity in identity order; a
 resolved identity beyond that bound carries `"evaluations":null`, meaning it
 was not evaluated, never that every detector passed it. A PID absent from that
 tick resolves as `not_observed`; `explain` answers `unavailable` until suggestions are available; `dismiss`
