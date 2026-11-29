@@ -170,10 +170,27 @@ pub fn coverage(
 }
 
 /// Returns validated ancestors, nearest first, without crossing an
-/// unvalidated parent edge. A zero start time ends the walk.
+/// unvalidated parent edge. A zero start time ends the walk, and so does
+/// [`MAX_ANCESTRY_DEPTH`] links.
 pub fn ancestry(
     scan: &BTreeMap<(u32, u64), ProcessProvenance>,
     identity: (u32, u64),
+) -> Vec<(u32, u64)> {
+    walk_ancestry(scan, identity, Some(MAX_ANCESTRY_DEPTH))
+}
+
+/// Validated ancestors without the 32-link cap; bounded only by scan size.
+fn full_ancestry(
+    provenance: &BTreeMap<(u32, u64), ProcessProvenance>,
+    identity: (u32, u64),
+) -> Vec<(u32, u64)> {
+    walk_ancestry(provenance, identity, None)
+}
+
+fn walk_ancestry(
+    scan: &BTreeMap<(u32, u64), ProcessProvenance>,
+    identity: (u32, u64),
+    max_hops: Option<u32>,
 ) -> Vec<(u32, u64)> {
     if identity.1 == 0 {
         return Vec::new();
@@ -181,7 +198,6 @@ pub fn ancestry(
     let mut ancestors = Vec::new();
     let mut visited = BTreeSet::from([identity]);
     let mut current = identity;
-    let mut hops = 0;
     while let Some(row) = scan.get(&current) {
         let ParentContext::Resolved {
             pid,
@@ -194,44 +210,14 @@ pub fn ancestry(
             break;
         }
         let parent = (pid, start_time_secs);
-        if visited.contains(&parent) || hops == MAX_ANCESTRY_DEPTH || !scan.contains_key(&parent) {
+        if visited.contains(&parent)
+            || !scan.contains_key(&parent)
+            || max_hops.is_some_and(|max| ancestors.len() as u32 >= max)
+        {
             break;
         }
         ancestors.push(parent);
         visited.insert(parent);
-        hops += 1;
-        current = parent;
-    }
-    ancestors
-}
-
-/// Validated ancestors without the 32-link cap; bounded only by scan size.
-fn full_ancestry(
-    provenance: &BTreeMap<(u32, u64), ProcessProvenance>,
-    identity: (u32, u64),
-) -> Vec<(u32, u64)> {
-    if identity.1 == 0 {
-        return Vec::new();
-    }
-    let mut ancestors = Vec::new();
-    let mut visited = BTreeSet::from([identity]);
-    let mut current = identity;
-    while let Some(row) = provenance.get(&current) {
-        let ParentContext::Resolved {
-            pid,
-            start_time_secs,
-        } = row.parent
-        else {
-            break;
-        };
-        if start_time_secs == 0 {
-            break;
-        }
-        let parent = (pid, start_time_secs);
-        if !visited.insert(parent) || !provenance.contains_key(&parent) {
-            break;
-        }
-        ancestors.push(parent);
         current = parent;
     }
     ancestors
