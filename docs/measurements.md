@@ -33,10 +33,11 @@ An advisory finding describes a process identity, finding kind, confidence,
 observation time, explanation, and evidence aggregated from retained process
 history samples. Evidence covers sampled CPU and memory activity; a detached
 finding also records its corroborator and run length, an abandonment finding
-records its classified signals and aggregates, and a generation finding records
-sanitized observed version strings and idle-history aggregates. The kind is
-`cpu`, `memory`, `tree`, `detached`, `abandonment` or `generation`. Only `memory`
-is action-eligible; the other kinds are read-only advice.
+records its classified signals and aggregates, a generation finding records
+sanitized observed version strings and idle-history aggregates, and a worker
+finding records counts, booleans, a role category and an observed span. The kind
+is `cpu`, `memory`, `tree`, `detached`, `abandonment`, `generation` or `worker`.
+Only `memory` is action-eligible; the other kinds are read-only advice.
 
 Confidence describes evidence coverage for the finding's kind. Low means fewer
 than two retained observations support the finding, or no valid measurement
@@ -159,6 +160,29 @@ versions describe what was observed, never what is installed, current or latest.
 No names, paths, argv, environment data or symlink targets are carried. The
 `generation` kind is advisory only and never action-eligible.
 
+The duplicate worker detector groups current-scan identities by program key,
+install key, role, owner UID and supervisor bucket. A resolved parent identity
+from the same scan is the supervisor bucket; when the parent is unresolved it
+falls back to a session or process-group id. Without either, the identity is
+rejected with `family_unresolved` and joins no group. An unrecognized role is
+rejected with `role_unrecognized`. A group is reported only when it holds at
+least three members, at least two members idle at or below 1.0% CPU on every
+retained tick with at least six valid observations spanning at least 120 seconds,
+and a shared supervisor identity or shared session/pgrp. One member with a
+positive controlling terminal rejects the whole group as `multiple_sessions`,
+so intentional concurrent sessions are not flagged. Otherwise a too-small,
+too-busy or uncorroborated group is `redundancy_uncorroborated`. These floors
+are provisional (Q-04). One finding is emitted per group, anchored at the
+earliest first-seen idle identity with a `(pid, start_time_secs)` tie-break;
+`peer_count` is the group size. Each candidate identity gets an evaluation
+record, including rejections, so `wok explain` answers for peers. Evidence
+carries `peer_count`, `idle_peers`, `shared_supervisor`, `shared_session`, `role`
+and `observed_span_ms` only: no pid list, name, path, session id, version,
+argv or environment data. A worker finding whose anchor lies in a reported tree
+or under an abandonment finding is dropped in the same suppression pass;
+generation findings are unaffected. The `worker` kind is advisory only and
+never action-eligible.
+
 ### Advisory eligibility
 
 Report eligibility and action eligibility are separate assessments. Report
@@ -199,9 +223,9 @@ evidence; a process whose chain does not fit is not read and stays unknown.
 
 ### Evaluation records and explanations
 Once the observation window is ready, each process tick produces one
-evaluation record per process per detector, with a named outcome. The five
-detectors are idle memory, detached context, tree, abandonment and executable
-generation. The daemon caches at most five records per process, 5 120 at the default process limit, for that tick, and
+evaluation record per process per detector, with a named outcome. The six
+detectors are idle memory, detached context, tree, abandonment, executable
+generation and duplicate worker. The daemon caches at most six records per process, 6 144 at the default process limit, for that tick, and
 keeps no uncapped copy. Records are kept in identity order, so an
 identity beyond the bound explains as not evaluated. The records never cross the socket as raw session evidence: `wok
 explain` serves typed reasons, verdicts and detector outcomes from the cached
@@ -298,6 +322,6 @@ SIGKILL, retries, escalates, uses sudo, or acts on several processes. Background
 sampling, advisory findings, and any Kitty rendering stay read-only. A requested
 signal is not an exit: the kernel applies it to whichever process holds the PID at
 delivery, and macOS has no `pidfd` to close that gap. `wok close` refuses every
-advisory-only reference (`cpu`, `tree`, `detached`, `abandonment`, `generation`) before connecting, as a
+advisory-only reference (`cpu`, `tree`, `detached`, `abandonment`, `generation`, `worker`) before connecting, as a
 courtesy; the core preflight is the guard. A dismissed memory finding can still
 be closed by its full reference; the preview shows its current evidence.
