@@ -537,6 +537,8 @@ pub struct ProcessRecord {
     pub previous_parent_pid: Option<u32>,
     /// Tick that observed the most recent parent change, or `None` if none was observed.
     pub parent_changed_at_ms: Option<u64>,
+    pub(crate) previous_parent_identity: Option<(u32, u64)>,
+    pub(crate) previous_parent_disappeared: bool,
     /// Earliest scan timestamp for this identity.
     pub first_seen_ms: u64,
     /// Latest scan timestamp for this identity.
@@ -608,6 +610,26 @@ impl ProcessHistory {
 
         for process in processes {
             let identity = process.identity();
+            let previous = self
+                .records
+                .get(&identity)
+                .filter(|child| {
+                    !created_this_scan.contains(&identity)
+                        && child.parent_pid.is_some()
+                        && child.parent_pid != process.parent_pid
+                })
+                .and_then(|child| {
+                    self.records
+                        .values()
+                        .filter(|parent| {
+                            Some(parent.pid) == child.parent_pid
+                                && parent.start_time_secs != 0
+                                && parent.first_seen_ms < timestamp_ms
+                                && parent.last_seen_ms >= child.first_seen_ms
+                        })
+                        .max_by_key(|parent| parent.first_seen_ms)
+                        .map(|parent| (parent.identity(), parent.disappeared_at_ms.is_some()))
+                });
             match self.records.entry(identity) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     let mut observations = VecDeque::new();
@@ -625,6 +647,8 @@ impl ProcessHistory {
                         parent_pid: process.parent_pid,
                         previous_parent_pid: None,
                         parent_changed_at_ms: None,
+                        previous_parent_identity: None,
+                        previous_parent_disappeared: false,
                         first_seen_ms: timestamp_ms,
                         last_seen_ms: timestamp_ms,
                         disappeared_at_ms: None,
@@ -642,6 +666,9 @@ impl ProcessHistory {
                     {
                         record.previous_parent_pid = record.parent_pid;
                         record.parent_changed_at_ms = Some(timestamp_ms);
+                        record.previous_parent_identity = previous.map(|parent| parent.0);
+                        record.previous_parent_disappeared =
+                            previous.is_some_and(|parent| parent.1);
                     }
                     record.parent_pid = process.parent_pid;
                     record.disappeared_at_ms = None;
@@ -655,6 +682,21 @@ impl ProcessHistory {
                         non_interactive_wrapper: false,
                     });
                 }
+            }
+        }
+
+        let disappeared: BTreeSet<_> = self
+            .records
+            .values()
+            .filter(|record| record.disappeared_at_ms.is_some())
+            .map(ProcessRecord::identity)
+            .collect();
+        for record in self.records.values_mut() {
+            if record
+                .previous_parent_identity
+                .is_some_and(|parent| disappeared.contains(&parent))
+            {
+                record.previous_parent_disappeared = true;
             }
         }
 
