@@ -576,17 +576,6 @@ impl Detector for IdleProcessTreeDetector {
     }
 }
 
-/// Finite CPU sample for one member at one aligned tick.
-fn cpu_at(view: &EvaluationView<'_>, identity: (u32, u64), at_ms: u64) -> Option<f32> {
-    view.history
-        .get(identity)?
-        .observations()
-        .iter()
-        .find(|observation| observation.timestamp_ms == at_ms)?
-        .cpu_usage_percent
-        .filter(|cpu| cpu.is_finite())
-}
-
 /// The corroborated long-lived tree advisory detector.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IdleAbandonmentDetector;
@@ -742,17 +731,32 @@ impl Detector for IdleAbandonmentDetector {
                 ));
                 continue;
             }
-            let busy_at = coverage.ticks.iter().rev().find(|tick| {
-                members.identities.iter().any(|member| {
-                    cpu_at(view, *member, tick.timestamp_ms)
-                        .is_some_and(|cpu| cpu > config.max_idle_cpu_percent)
+            let tick_times: BTreeSet<_> = coverage
+                .ticks
+                .iter()
+                .map(|tick| tick.timestamp_ms)
+                .collect();
+            let busy_at = members
+                .identities
+                .iter()
+                .filter_map(|member| view.history.get(*member))
+                .flat_map(|record| {
+                    let samples: BTreeMap<_, _> = record
+                        .observations()
+                        .iter()
+                        .map(|sample| (sample.timestamp_ms, sample.cpu_usage_percent))
+                        .collect();
+                    samples.into_iter()
                 })
-            });
-            if let Some(tick) = busy_at {
-                records.push(reject(
-                    RejectionReason::BusyDescendant,
-                    Some(tick.timestamp_ms),
-                ));
+                .filter(|(at, cpu)| {
+                    tick_times.contains(at)
+                        && cpu
+                            .is_some_and(|cpu| cpu.is_finite() && cpu > config.max_idle_cpu_percent)
+                })
+                .map(|(at, _)| at)
+                .max();
+            if let Some(at) = busy_at {
+                records.push(reject(RejectionReason::BusyDescendant, Some(at)));
                 continue;
             }
 
@@ -784,13 +788,7 @@ impl Detector for IdleAbandonmentDetector {
             let disappeared = record.previous_parent_disappeared
                 && previous_identity.is_some_and(|parent| !view.provenance.contains_key(&parent))
                 && current_parent.is_some();
-            let low_activity = complete_ticks.len() >= config.min_abandonment_ticks
-                && complete_ticks.iter().all(|&at| {
-                    members.identities.iter().all(|member| {
-                        cpu_at(view, *member, at)
-                            .is_some_and(|cpu| cpu <= config.max_idle_cpu_percent)
-                    })
-                });
+            let low_activity = complete_ticks.len() >= config.min_abandonment_ticks;
 
             let mut observed = Vec::new();
             if changed {
@@ -2829,6 +2827,22 @@ mod tests {
             s: &BTreeMap<(u32, u64), SessionEvidence>,
         ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
             evaluate_at(h, rows, s, now_ms())
+        }
+
+        #[test]
+        fn duplicate_tick_uses_latest_member_sample() {
+            let mut ticks = shifted(idle_ticks(&memories()));
+            let mut duplicate = ticks[4].clone();
+            ticks[4].1[2].0 = 85.0;
+            duplicate.1[2].0 = 0.1;
+            ticks.insert(5, duplicate);
+            let mut rows = samples(CHANGE_AT);
+            for row in &mut rows[1..] {
+                row.4 += 1;
+            }
+            let h = history(&rows, &ticks, CHANGE_AT);
+            let (findings, _) = evaluate(&h, &provenance_rows(), &sessions());
+            assert_eq!(findings.len(), 1, "{findings:?}");
         }
 
         #[test]
