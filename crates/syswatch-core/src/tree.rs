@@ -1,0 +1,618 @@
+//! Validated parent/child forest derived from one provenance scan.
+//!
+//! Every edge comes from `ParentContext::Resolved` with a parent identity
+//! present in the same scan. `PidOnly`, `NoParent`, missing parents, cycles and
+//! zero start times are never linked: a subtree truncates at such a boundary
+//! instead of inventing a member. Ancestry walking reuses the 32-link cap from
+//! [`crate::eligibility::MAX_ANCESTRY_DEPTH`]; subtree traversal uses an
+//! explicit stack and a shared visited set, so each node is visited at most
+//! once across all roots.
+//!
+//! Memory from a traversal is a plain sum over member processes. It is never
+//! de-duplicated and is not reclaimable memory.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::eligibility::{MAX_ANCESTRY_DEPTH, SYSTEM_UID_THRESHOLD, is_terminal_program};
+use crate::provenance::{ParentContext, ProcessProvenance};
+use crate::session::{SessionEvidence, TerminalEvidence};
+
+/// One scan's validated parent/child forest, keyed by `(pid, start_time_secs)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeForest {
+    /// Validated children of each parent, nearest child first by identity.
+    pub children: BTreeMap<(u32, u64), Vec<(u32, u64)>>,
+    /// Identities present in this scan with a verifiable start time.
+    nodes: BTreeSet<(u32, u64)>,
+}
+
+/// One root's validated subtree summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeMembers {
+    /// Root first, then descendants in deterministic depth-first order.
+    pub identities: Vec<(u32, u64)>,
+    /// Number of identities in this subtree, including the root.
+    pub member_count: u32,
+    /// Summed resident bytes of members with a reported value.
+    pub subtree_rss_bytes: u64,
+    /// Number of validated direct children of the root.
+    pub root_children: u32,
+    /// True when every member has a reported valid CPU sample.
+    pub cpu_valid: bool,
+}
+
+/// Returns validated ancestors, nearest first, without crossing an
+/// unvalidated parent edge. A zero start time ends the walk.
+pub fn ancestry(
+    scan: &BTreeMap<(u32, u64), ProcessProvenance>,
+    identity: (u32, u64),
+) -> Vec<(u32, u64)> {
+    if identity.1 == 0 {
+        return Vec::new();
+    }
+    let mut ancestors = Vec::new();
+    let mut visited = BTreeSet::from([identity]);
+    let mut current = identity;
+    let mut hops = 0;
+    while let Some(row) = scan.get(&current) {
+        let ParentContext::Resolved {
+            pid,
+            start_time_secs,
+        } = row.parent
+        else {
+            break;
+        };
+        if start_time_secs == 0 {
+            break;
+        }
+        let parent = (pid, start_time_secs);
+        if visited.contains(&parent) || hops == MAX_ANCESTRY_DEPTH || !scan.contains_key(&parent) {
+            break;
+        }
+        ancestors.push(parent);
+        visited.insert(parent);
+        hops += 1;
+        current = parent;
+    }
+    ancestors
+}
+
+/// Builds the children index once from one scan's validated parent edges.
+pub fn build_forest(scan: &BTreeMap<(u32, u64), ProcessProvenance>) -> TreeForest {
+    let nodes: BTreeSet<(u32, u64)> = scan.keys().copied().filter(|id| id.1 != 0).collect();
+    let mut edges: BTreeMap<(u32, u64), (u32, u64)> = BTreeMap::new();
+    for (&child, row) in scan {
+        let ParentContext::Resolved {
+            pid,
+            start_time_secs,
+        } = row.parent
+        else {
+            continue;
+        };
+        if start_time_secs == 0 {
+            continue;
+        }
+        let parent = (pid, start_time_secs);
+        if parent != child && nodes.contains(&parent) {
+            edges.insert(child, parent);
+        }
+    }
+
+    let cyclic = cyclic_nodes(&edges);
+    let mut children: BTreeMap<(u32, u64), Vec<(u32, u64)>> = BTreeMap::new();
+    for (child, parent) in edges {
+        if !cyclic.contains(&child) {
+            children.entry(parent).or_default().push(child);
+        }
+    }
+    TreeForest { children, nodes }
+}
+
+/// Returns user-owned, non-interactive roots under the root policy.
+pub fn select_roots(
+    scan: &BTreeMap<(u32, u64), ProcessProvenance>,
+    session: &BTreeMap<(u32, u64), SessionEvidence>,
+    monitor: Option<(u32, u64)>,
+) -> Vec<(u32, u64)> {
+    scan.iter()
+        .filter(|(identity, row)| is_root(scan, session, monitor, **identity, row))
+        .map(|(identity, _)| *identity)
+        .collect()
+}
+
+/// Walks one root's subtree once and summarizes its members.
+///
+/// Missing resident values contribute zero bytes; a member absent from
+/// `cpu_valid` makes the member set's CPU validity false.
+pub fn traverse(
+    forest: &TreeForest,
+    root: (u32, u64),
+    rss_bytes: &BTreeMap<(u32, u64), u64>,
+    cpu_valid: &BTreeSet<(u32, u64)>,
+) -> Option<TreeMembers> {
+    if !forest.nodes.contains(&root) {
+        return None;
+    }
+
+    let mut identities = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root];
+    let mut subtree_rss_bytes: u64 = 0;
+    let mut all_cpu_valid = true;
+    while let Some(identity) = stack.pop() {
+        if !visited.insert(identity) {
+            continue;
+        }
+        identities.push(identity);
+        subtree_rss_bytes =
+            subtree_rss_bytes.saturating_add(rss_bytes.get(&identity).copied().unwrap_or_default());
+        all_cpu_valid &= cpu_valid.contains(&identity);
+        if let Some(children) = forest.children.get(&identity) {
+            stack.extend(
+                children
+                    .iter()
+                    .copied()
+                    .filter(|child| !visited.contains(child)),
+            );
+        }
+    }
+
+    let root_children = forest.children.get(&root).map_or(0, Vec::len);
+    Some(TreeMembers {
+        member_count: identities.len() as u32,
+        identities,
+        subtree_rss_bytes,
+        root_children: root_children as u32,
+        cpu_valid: all_cpu_valid,
+    })
+}
+
+/// Identities whose parent link takes part in a cycle.
+fn cyclic_nodes(edges: &BTreeMap<(u32, u64), (u32, u64)>) -> BTreeSet<(u32, u64)> {
+    let mut cyclic = BTreeSet::new();
+    for &start in edges.keys() {
+        if cyclic.contains(&start) {
+            continue;
+        }
+        let mut walk = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut current = start;
+        let mut hops = 0;
+        loop {
+            if seen.contains(&current) {
+                let from = walk
+                    .iter()
+                    .position(|id| *id == current)
+                    .unwrap_or_default();
+                cyclic.extend(walk[from..].iter().copied());
+                break;
+            }
+            seen.insert(current);
+            walk.push(current);
+            if hops == MAX_ANCESTRY_DEPTH {
+                break;
+            }
+            let Some(parent) = edges.get(&current) else {
+                break;
+            };
+            current = *parent;
+            hops += 1;
+        }
+    }
+    cyclic
+}
+
+/// Validated parent row of one process, when the edge is trustworthy.
+fn validated_parent<'a>(
+    scan: &'a BTreeMap<(u32, u64), ProcessProvenance>,
+    row: &ProcessProvenance,
+) -> Option<&'a ProcessProvenance> {
+    let ParentContext::Resolved {
+        pid,
+        start_time_secs,
+    } = row.parent
+    else {
+        return None;
+    };
+    if start_time_secs == 0 {
+        return None;
+    }
+    scan.get(&(pid, start_time_secs))
+        .filter(|parent| parent.start_time_secs != 0)
+}
+
+fn is_root(
+    scan: &BTreeMap<(u32, u64), ProcessProvenance>,
+    session: &BTreeMap<(u32, u64), SessionEvidence>,
+    monitor: Option<(u32, u64)>,
+    identity: (u32, u64),
+    row: &ProcessProvenance,
+) -> bool {
+    if identity.1 == 0 || !row.owner_uid.is_some_and(|uid| uid >= SYSTEM_UID_THRESHOLD) {
+        return false;
+    }
+    if monitor == Some(identity) {
+        return false;
+    }
+    let terminal = session.get(&identity).map(SessionEvidence::terminal);
+    if terminal == Some(TerminalEvidence::Present) {
+        return false;
+    }
+    if row.program.as_deref().is_some_and(is_terminal_program) {
+        return false;
+    }
+    if monitor.is_some()
+        && ancestry(scan, identity)
+            .iter()
+            .any(|ancestor| Some(*ancestor) == monitor)
+    {
+        return false;
+    }
+    match validated_parent(scan, row) {
+        None => true,
+        Some(parent) => {
+            parent
+                .owner_uid
+                .is_some_and(|uid| uid < SYSTEM_UID_THRESHOLD)
+                || parent.program.as_deref().is_some_and(is_terminal_program)
+                || session
+                    .get(&parent.identity())
+                    .is_some_and(|evidence| evidence.terminal() == TerminalEvidence::Present)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provenance(
+        pid: u32,
+        start: u64,
+        owner: Option<u32>,
+        parent: ParentContext,
+        program: &str,
+    ) -> ProcessProvenance {
+        ProcessProvenance {
+            pid,
+            start_time_secs: start,
+            executable: None,
+            program: Some(program.into()),
+            owner_uid: owner,
+            parent,
+        }
+    }
+
+    fn scan(rows: Vec<ProcessProvenance>) -> BTreeMap<(u32, u64), ProcessProvenance> {
+        rows.into_iter().map(|row| (row.identity(), row)).collect()
+    }
+
+    fn evidence(pid: u32, start: u64, tty: Option<i64>) -> SessionEvidence {
+        SessionEvidence {
+            pid,
+            start_time_secs: start,
+            pgrp: Some(1),
+            session: Some(1),
+            tty,
+            tpgid: Some(1),
+        }
+    }
+
+    fn sessions(rows: Vec<SessionEvidence>) -> BTreeMap<(u32, u64), SessionEvidence> {
+        rows.into_iter().map(|row| (row.identity(), row)).collect()
+    }
+
+    fn absent_session() -> SessionEvidence {
+        evidence(0, 0, Some(0))
+    }
+
+    fn user(pid: u32, start: u64, parent: ParentContext) -> ProcessProvenance {
+        provenance(pid, start, Some(501), parent, "worker")
+    }
+
+    #[test]
+    fn plain_chain_yields_one_root_and_all_descendants() {
+        let scan = scan(vec![
+            user(10, 1, ParentContext::NoParent),
+            user(
+                11,
+                2,
+                ParentContext::Resolved {
+                    pid: 10,
+                    start_time_secs: 1,
+                },
+            ),
+            user(
+                12,
+                3,
+                ParentContext::Resolved {
+                    pid: 11,
+                    start_time_secs: 2,
+                },
+            ),
+        ]);
+        let session = sessions(vec![absent_session()]);
+        let forest = build_forest(&scan);
+        let roots = select_roots(&scan, &session, None);
+        assert_eq!(roots, vec![(10, 1)]);
+
+        let rss = BTreeMap::from([((10, 1), 100), ((11, 2), 200), ((12, 3), 300)]);
+        let cpu = BTreeSet::from([(10, 1), (11, 2), (12, 3)]);
+        let members = traverse(&forest, (10, 1), &rss, &cpu).expect("root in forest");
+        assert_eq!(members.identities, vec![(10, 1), (11, 2), (12, 3)]);
+        assert_eq!(members.member_count, 3);
+        assert_eq!(members.subtree_rss_bytes, 600);
+        assert_eq!(members.root_children, 1);
+        assert!(members.cpu_valid);
+
+        let incomplete = BTreeSet::from([(10, 1), (11, 2)]);
+        let members = traverse(&forest, (10, 1), &rss, &incomplete).expect("root in forest");
+        assert!(!members.cpu_valid);
+    }
+
+    #[test]
+    fn several_children_of_one_root_are_summed_once() {
+        let parent = ParentContext::Resolved {
+            pid: 10,
+            start_time_secs: 1,
+        };
+        let scan = scan(vec![
+            user(10, 1, ParentContext::NoParent),
+            user(11, 2, parent.clone()),
+            user(12, 2, parent.clone()),
+            user(13, 2, parent),
+        ]);
+        let session = sessions(vec![absent_session()]);
+        let forest = build_forest(&scan);
+        assert_eq!(select_roots(&scan, &session, None), vec![(10, 1)]);
+
+        let members =
+            traverse(&forest, (10, 1), &BTreeMap::new(), &BTreeSet::new()).expect("root in forest");
+        assert_eq!(members.member_count, 4);
+        assert_eq!(members.root_children, 3);
+        let identities: BTreeSet<_> = members.identities.iter().copied().collect();
+        assert_eq!(
+            identities,
+            BTreeSet::from([(10, 1), (11, 2), (12, 2), (13, 2)])
+        );
+    }
+
+    #[test]
+    fn pid_only_parent_is_not_crossed() {
+        let scan = scan(vec![
+            user(10, 1, ParentContext::NoParent),
+            user(11, 2, ParentContext::PidOnly(10)),
+        ]);
+        let session = sessions(vec![absent_session()]);
+        let forest = build_forest(&scan);
+        let roots = select_roots(&scan, &session, None);
+        assert_eq!(roots, vec![(10, 1), (11, 2)]);
+
+        let members = traverse(&forest, (11, 2), &BTreeMap::new(), &BTreeSet::new())
+            .expect("child is its own root");
+        assert_eq!(members.identities, vec![(11, 2)]);
+        assert_eq!(members.member_count, 1);
+        assert_eq!(members.root_children, 0);
+    }
+
+    #[test]
+    fn no_parent_ends_a_subtree() {
+        let scan = scan(vec![
+            user(10, 1, ParentContext::NoParent),
+            user(11, 2, ParentContext::NoParent),
+        ]);
+        let session = sessions(vec![absent_session()]);
+        let forest = build_forest(&scan);
+        assert_eq!(select_roots(&scan, &session, None), vec![(10, 1), (11, 2)]);
+        for root in [(10, 1), (11, 2)] {
+            let members = traverse(&forest, root, &BTreeMap::new(), &BTreeSet::new())
+                .expect("root in forest");
+            assert_eq!(members.identities, vec![root]);
+        }
+    }
+
+    #[test]
+    fn cycle_terminates_and_drops_its_edges() {
+        let scan = scan(vec![
+            user(
+                1,
+                1,
+                ParentContext::Resolved {
+                    pid: 2,
+                    start_time_secs: 1,
+                },
+            ),
+            user(
+                2,
+                1,
+                ParentContext::Resolved {
+                    pid: 1,
+                    start_time_secs: 1,
+                },
+            ),
+        ]);
+        let session = sessions(vec![absent_session()]);
+        let forest = build_forest(&scan);
+        assert!(select_roots(&scan, &session, None).is_empty());
+        assert!(forest.children.is_empty());
+        for identity in [(1, 1), (2, 1)] {
+            let members = traverse(&forest, identity, &BTreeMap::new(), &BTreeSet::new())
+                .expect("node in forest");
+            assert_eq!(members.identities, vec![identity]);
+            assert!(ancestry(&scan, identity).len() <= MAX_ANCESTRY_DEPTH as usize);
+        }
+    }
+
+    #[test]
+    fn zero_start_identity_is_never_linked() {
+        let scan = scan(vec![
+            user(10, 0, ParentContext::NoParent),
+            user(
+                11,
+                2,
+                ParentContext::Resolved {
+                    pid: 10,
+                    start_time_secs: 0,
+                },
+            ),
+        ]);
+        let session = sessions(vec![absent_session()]);
+        let forest = build_forest(&scan);
+        assert_eq!(select_roots(&scan, &session, None), vec![(11, 2)]);
+        assert!(ancestry(&scan, (11, 2)).is_empty());
+        assert!(traverse(&forest, (10, 0), &BTreeMap::new(), &BTreeSet::new()).is_none());
+        let members = traverse(&forest, (11, 2), &BTreeMap::new(), &BTreeSet::new())
+            .expect("child is its own root");
+        assert_eq!(members.identities, vec![(11, 2)]);
+    }
+
+    #[test]
+    fn reused_pid_is_a_distinct_node() {
+        let scan = scan(vec![
+            user(10, 1, ParentContext::NoParent),
+            user(
+                11,
+                2,
+                ParentContext::Resolved {
+                    pid: 10,
+                    start_time_secs: 1,
+                },
+            ),
+            user(10, 9, ParentContext::NoParent),
+            user(
+                11,
+                8,
+                ParentContext::Resolved {
+                    pid: 10,
+                    start_time_secs: 9,
+                },
+            ),
+        ]);
+        let session = sessions(vec![absent_session()]);
+        let forest = build_forest(&scan);
+        assert_eq!(select_roots(&scan, &session, None), vec![(10, 1), (10, 9)]);
+        for (root, child) in [((10, 1), (11, 2)), ((10, 9), (11, 8))] {
+            let members = traverse(&forest, root, &BTreeMap::new(), &BTreeSet::new())
+                .expect("root in forest");
+            assert_eq!(members.identities, vec![root, child]);
+        }
+    }
+
+    #[test]
+    fn interactive_roots_are_refused() {
+        let scan = scan(vec![
+            provenance(10, 1, Some(501), ParentContext::NoParent, "zsh"),
+            user(20, 2, ParentContext::NoParent),
+            user(30, 3, ParentContext::NoParent),
+            provenance(40, 4, Some(501), ParentContext::NoParent, "kitty"),
+        ]);
+        let session = sessions(vec![
+            absent_session(),
+            evidence(20, 2, Some(1)),
+            evidence(30, 3, Some(0)),
+        ]);
+        assert_eq!(select_roots(&scan, &session, None), vec![(30, 3)]);
+    }
+
+    #[test]
+    fn launchd_owned_child_is_promoted_to_root() {
+        let scan = scan(vec![
+            provenance(1, 1, Some(0), ParentContext::NoParent, "launchd"),
+            provenance(
+                100,
+                2,
+                Some(501),
+                ParentContext::Resolved {
+                    pid: 1,
+                    start_time_secs: 1,
+                },
+                "claude",
+            ),
+            user(
+                101,
+                3,
+                ParentContext::Resolved {
+                    pid: 100,
+                    start_time_secs: 2,
+                },
+            ),
+        ]);
+        let session = sessions(vec![absent_session()]);
+        let forest = build_forest(&scan);
+        assert_eq!(select_roots(&scan, &session, None), vec![(100, 2)]);
+        let members =
+            traverse(&forest, (100, 2), &BTreeMap::new(), &BTreeSet::new()).expect("promoted root");
+        assert_eq!(members.identities, vec![(100, 2), (101, 3)]);
+    }
+
+    #[test]
+    fn monitor_identity_is_not_a_root() {
+        let scan = scan(vec![
+            user(10, 1, ParentContext::NoParent),
+            user(
+                11,
+                2,
+                ParentContext::Resolved {
+                    pid: 10,
+                    start_time_secs: 1,
+                },
+            ),
+        ]);
+        let session = sessions(vec![absent_session()]);
+        assert!(select_roots(&scan, &session, Some((10, 1))).is_empty());
+    }
+
+    #[test]
+    fn monitor_ancestor_prevents_root_promotion() {
+        let scan = scan(vec![
+            provenance(1, 1, Some(0), ParentContext::NoParent, "launchd"),
+            provenance(
+                10,
+                2,
+                Some(0),
+                ParentContext::Resolved {
+                    pid: 1,
+                    start_time_secs: 1,
+                },
+                "wok",
+            ),
+            user(
+                11,
+                3,
+                ParentContext::Resolved {
+                    pid: 10,
+                    start_time_secs: 2,
+                },
+            ),
+        ]);
+        let session = sessions(vec![absent_session()]);
+        assert!(select_roots(&scan, &session, Some((10, 2))).is_empty());
+    }
+
+    #[test]
+    fn thousand_node_scan_traverses_without_deep_recursion() {
+        let mut rows = Vec::with_capacity(1000);
+        for index in 0..1000_u32 {
+            let pid = index + 1;
+            let start = 1000 + u64::from(index);
+            let parent = if index == 0 {
+                ParentContext::NoParent
+            } else {
+                ParentContext::Resolved {
+                    pid: pid - 1,
+                    start_time_secs: start - 1,
+                }
+            };
+            rows.push(user(pid, start, parent));
+        }
+        let scan = scan(rows);
+        let session = sessions(vec![absent_session()]);
+        let forest = build_forest(&scan);
+        assert_eq!(select_roots(&scan, &session, None), vec![(1, 1000)]);
+
+        let members = traverse(&forest, (1, 1000), &BTreeMap::new(), &BTreeSet::new())
+            .expect("root in forest");
+        assert_eq!(members.member_count, 1000);
+        assert_eq!(members.identities.len(), 1000);
+    }
+}
