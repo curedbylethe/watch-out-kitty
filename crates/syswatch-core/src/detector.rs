@@ -4,7 +4,7 @@
 //! only; ordinary telemetry still displays such a process. A detached run counts
 //! only scans that history marked as non-interactive shell-wrapper scans.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::advisory::{self, AttachmentVerdict, ReportReason, ReportState};
 use crate::eligibility::AncestryOutcome;
@@ -12,10 +12,11 @@ use crate::evaluation::{
     Detector, EvaluationOutcome, EvaluationRecord, EvaluationView, RejectionReason,
 };
 use crate::findings::{
-    self, AdvisoryFinding, Confidence, DetachmentCorroborator, DetachmentEvidence, FindingEvidence,
-    FindingId, FindingKind,
+    self, AdvisoryFinding, Confidence, CpuActivity, DetachmentCorroborator, DetachmentEvidence,
+    FindingEvidence, FindingId, FindingKind, MemoryActivity, TreeEvidence,
 };
 use crate::history::{ProcessHistory, ProcessRecord};
+use crate::tree;
 
 /// Default minimum memory, in bytes (256 MiB).
 pub const DEFAULT_MIN_MEMORY_BYTES: u64 = 268_435_456;
@@ -35,6 +36,14 @@ pub const DEFAULT_SCAN_INTERVAL_MS: u64 = 5_000;
 pub const DEFAULT_MIN_DETACHED_SPAN_MS: u64 = 300_000;
 /// Default minimum validated ancestry links that corroborate detachment.
 pub const DEFAULT_MIN_CORROBORATING_ANCESTRY_HOPS: u32 = 3;
+/// Default minimum summed tree memory, in bytes (128 MiB). A chosen floor proven by the acceptance fixture.
+pub const DEFAULT_MIN_TREE_MEMORY_BYTES: u64 = 134_217_728;
+/// Default minimum number of members in a reported tree.
+pub const DEFAULT_MIN_TREE_MEMBERS: u32 = 3;
+/// Default minimum count of complete tree observations.
+pub const DEFAULT_MIN_TREE_VALID_OBSERVATIONS: usize = 6;
+/// Default minimum span of tree observations, in milliseconds.
+pub const DEFAULT_MIN_TREE_SPAN_MS: u64 = 120_000;
 
 /// Thresholds for history-only candidate evaluation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,6 +66,14 @@ pub struct DetectorConfig {
     pub min_detached_span_ms: u64,
     /// Minimum validated ancestry links that corroborate detachment.
     pub min_corroborating_ancestry_hops: u32,
+    /// Minimum summed resident bytes across the subtree.
+    pub min_tree_memory_bytes: u64,
+    /// Minimum number of members, including the root.
+    pub min_tree_members: u32,
+    /// Minimum count of tree ticks with a complete summed CPU sample.
+    pub min_tree_valid_observations: usize,
+    /// Minimum span of tree observations in milliseconds.
+    pub min_tree_span_ms: u64,
 }
 impl Default for DetectorConfig {
     fn default() -> Self {
@@ -70,6 +87,10 @@ impl Default for DetectorConfig {
             scan_interval_ms: DEFAULT_SCAN_INTERVAL_MS,
             min_detached_span_ms: DEFAULT_MIN_DETACHED_SPAN_MS,
             min_corroborating_ancestry_hops: DEFAULT_MIN_CORROBORATING_ANCESTRY_HOPS,
+            min_tree_memory_bytes: DEFAULT_MIN_TREE_MEMORY_BYTES,
+            min_tree_members: DEFAULT_MIN_TREE_MEMBERS,
+            min_tree_valid_observations: DEFAULT_MIN_TREE_VALID_OBSERVATIONS,
+            min_tree_span_ms: DEFAULT_MIN_TREE_SPAN_MS,
         }
     }
 }
@@ -287,6 +308,254 @@ impl Detector for IdleMemoryDetector {
                 outcome: EvaluationOutcome::Reported { confidence },
             });
         }
+        findings::sort(&mut findings);
+        records.sort_by_key(|record| (record.identity, record.kind));
+        (findings, records)
+    }
+}
+
+/// The sustained idle-process-tree advisory detector.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IdleProcessTreeDetector;
+
+impl Detector for IdleProcessTreeDetector {
+    fn kind(&self) -> FindingKind {
+        FindingKind::MemoryTree
+    }
+
+    fn evaluate(
+        &self,
+        view: &EvaluationView<'_>,
+        config: &DetectorConfig,
+    ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+        let roots: BTreeSet<_> = tree::select_roots(view.provenance, view.session, view.monitor)
+            .into_iter()
+            .collect();
+        let forest = tree::build_forest(view.provenance);
+
+        // Latest member memory and CPU validity, both at or before now_ms.
+        let mut rss_bytes = BTreeMap::new();
+        let mut cpu_valid = BTreeSet::new();
+        for record in view.history.iter() {
+            let Some(latest) = record
+                .observations()
+                .iter()
+                .filter(|observation| observation.timestamp_ms <= view.now_ms)
+                .max_by_key(|observation| observation.timestamp_ms)
+            else {
+                continue;
+            };
+            rss_bytes.insert(record.identity(), latest.memory_bytes);
+            if latest.cpu_usage_percent.is_some_and(f32::is_finite) {
+                cpu_valid.insert(record.identity());
+            }
+        }
+
+        let identities: BTreeSet<_> = view
+            .history
+            .iter()
+            .map(ProcessRecord::identity)
+            .chain(view.provenance.keys().copied())
+            .collect();
+        let mut findings = Vec::new();
+        let mut records = Vec::with_capacity(identities.len());
+
+        for identity in identities {
+            let Some(record) = view.history.get(identity) else {
+                records.push(EvaluationRecord {
+                    identity,
+                    kind: self.kind(),
+                    observed_at_ms: None,
+                    outcome: EvaluationOutcome::Rejected(RejectionReason::NoHistoryRow),
+                });
+                continue;
+            };
+            let observed_at_ms = record
+                .observations()
+                .iter()
+                .filter(|observation| observation.timestamp_ms <= view.now_ms)
+                .map(|observation| observation.timestamp_ms)
+                .max();
+            let reject = |reason: RejectionReason, at: Option<u64>| EvaluationRecord {
+                identity,
+                kind: self.kind(),
+                observed_at_ms: at,
+                outcome: EvaluationOutcome::Rejected(reason),
+            };
+
+            if record.disappeared_at_ms.is_some() {
+                records.push(reject(RejectionReason::Disappeared, observed_at_ms));
+                continue;
+            }
+            if record.start_time_secs == 0 {
+                records.push(reject(
+                    RejectionReason::UnverifiableIdentity,
+                    observed_at_ms,
+                ));
+                continue;
+            }
+            if view.now_ms.saturating_sub(record.last_seen_ms) > config.max_staleness_ms {
+                records.push(reject(RejectionReason::StaleObservation, observed_at_ms));
+                continue;
+            }
+            let Some(newest_ms) = observed_at_ms else {
+                records.push(reject(RejectionReason::MissingOrFutureObservation, None));
+                continue;
+            };
+            if view.now_ms.saturating_sub(newest_ms) > config.max_staleness_ms {
+                records.push(reject(RejectionReason::StaleObservation, Some(newest_ms)));
+                continue;
+            }
+            if !roots.contains(&identity) {
+                records.push(reject(RejectionReason::NotARoot, Some(newest_ms)));
+                continue;
+            }
+
+            let report = advisory::assess(identity, view.provenance, view.session, view.monitor);
+            if report.state != ReportState::Reportable {
+                records.push(reject(
+                    RejectionReason::NotReportable(report.reasons),
+                    Some(newest_ms),
+                ));
+                continue;
+            }
+            let Some(members) = tree::traverse(&forest, identity, &rss_bytes, &cpu_valid) else {
+                records.push(reject(RejectionReason::NotARoot, Some(newest_ms)));
+                continue;
+            };
+            if members.member_count < config.min_tree_members {
+                records.push(reject(RejectionReason::TreeTooSmall, Some(newest_ms)));
+                continue;
+            }
+            let Some(coverage) = tree::coverage(view.history, &members.identities, view.now_ms)
+            else {
+                records.push(reject(RejectionReason::TreeCpuIncomplete, Some(newest_ms)));
+                continue;
+            };
+            let last_tick = coverage.ticks.last().expect("coverage has two ticks");
+            if last_tick.summed_rss_bytes < config.min_tree_memory_bytes {
+                records.push(reject(
+                    RejectionReason::MemoryBelowFloor,
+                    Some(coverage.latest_ms),
+                ));
+                continue;
+            }
+            if coverage.span_ms < config.min_tree_span_ms {
+                records.push(reject(
+                    RejectionReason::TreeSpanTooShort,
+                    Some(coverage.latest_ms),
+                ));
+                continue;
+            }
+            if view.now_ms.saturating_sub(coverage.latest_ms) > config.max_staleness_ms {
+                records.push(reject(
+                    RejectionReason::StaleObservation,
+                    Some(coverage.latest_ms),
+                ));
+                continue;
+            }
+
+            let mut cpu_sum = 0.0_f64;
+            let mut cpu_max = 0.0_f32;
+            let mut cpu_ticks = 0;
+            let mut busy_at = None;
+            for tick in &coverage.ticks {
+                let Some(cpu) = tick.summed_cpu_percent else {
+                    continue;
+                };
+                if cpu > config.max_idle_cpu_percent {
+                    busy_at = Some(tick.timestamp_ms);
+                    break;
+                }
+                cpu_sum += f64::from(cpu);
+                cpu_max = cpu_max.max(cpu);
+                cpu_ticks += 1;
+            }
+            if let Some(at) = busy_at {
+                records.push(reject(RejectionReason::CpuAboveIdleCeiling, Some(at)));
+                continue;
+            }
+            let cpu = (cpu_ticks > 0).then(|| CpuActivity {
+                max_percent: cpu_max,
+                mean_percent: (cpu_sum / cpu_ticks as f64) as f32,
+                valid_samples: coverage.valid_cpu_ticks,
+            });
+            if cpu
+                .as_ref()
+                .is_none_or(|cpu| cpu.valid_samples < config.min_tree_valid_observations)
+            {
+                records.push(reject(
+                    RejectionReason::TreeCpuIncomplete,
+                    Some(coverage.latest_ms),
+                ));
+                continue;
+            }
+            let cpu = cpu.expect("valid_samples checked");
+            let memory = MemoryActivity {
+                latest_bytes: last_tick.summed_rss_bytes,
+                max_bytes: coverage
+                    .ticks
+                    .iter()
+                    .map(|tick| tick.summed_rss_bytes)
+                    .max()
+                    .expect("coverage has two ticks"),
+            };
+
+            let missing_evidence = report.reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    ReportReason::MissingSessionEvidence
+                        | ReportReason::AncestryIncomplete
+                        | ReportReason::AncestryCycle
+                        | ReportReason::AncestryTooDeep
+                )
+            });
+            let mut confidence = if coverage.ticks.len() < 2 {
+                Confidence::Low
+            } else if cpu_ticks != coverage.ticks.len() {
+                Confidence::Medium
+            } else {
+                Confidence::High
+            };
+            if missing_evidence {
+                confidence = Confidence::Medium;
+            }
+
+            findings.push(AdvisoryFinding {
+                id: FindingId {
+                    pid: identity.0,
+                    start_time_secs: identity.1,
+                    kind: self.kind(),
+                },
+                confidence,
+                observed_at_ms: coverage.latest_ms,
+                explanation: format!(
+                    "tree of {} members held {} MiB of summed memory while idle across {} ticks over {} s; review this tree",
+                    members.member_count,
+                    memory.latest_bytes / 1_048_576,
+                    coverage.ticks.len(),
+                    coverage.span_ms / 1000,
+                ),
+                evidence: FindingEvidence {
+                    sample_count: coverage.ticks.len(),
+                    span_ms: coverage.span_ms,
+                    cpu: Some(cpu),
+                    memory: Some(memory),
+                    detachment: None,
+                    tree: Some(TreeEvidence {
+                        member_count: members.member_count,
+                        root_children: members.root_children,
+                    }),
+                },
+            });
+            records.push(EvaluationRecord {
+                identity,
+                kind: self.kind(),
+                observed_at_ms: Some(coverage.latest_ms),
+                outcome: EvaluationOutcome::Reported { confidence },
+            });
+        }
+
         findings::sort(&mut findings);
         records.sort_by_key(|record| (record.identity, record.kind));
         (findings, records)
@@ -1586,5 +1855,420 @@ mod tests {
                 .iter()
                 .all(|record| record.kind == FindingKind::Detached)
         );
+    }
+
+    mod tree_detector {
+        use super::*;
+        use crate::provenance::ParentContext;
+        use crate::session::SessionEvidence;
+        use std::collections::BTreeMap;
+
+        const HOST: (u32, u64) = (100, 10);
+        const LAUNCHD: (u32, u64) = (1, 1);
+        // Stage-02 coverage times: seven ticks spanning 120 s, the tree span floor.
+        const TIMES: [u64; 7] = [0, 1, 24_001, 48_001, 72_001, 96_001, 120_001];
+        const HOST_BYTES: u64 = 14 * 1_048_576 + 512 * 1024;
+        const WORKER_BYTES: u64 = 199 * 1_048_576 + 512 * 1024;
+        const CHILD_BYTES: u64 = 1_048_576;
+
+        fn parent_of(identity: (u32, u64)) -> ParentContext {
+            ParentContext::Resolved {
+                pid: identity.0,
+                start_time_secs: identity.1,
+            }
+        }
+
+        fn row(
+            pid: u32,
+            start: u64,
+            owner_uid: u32,
+            parent: ParentContext,
+            program: &str,
+        ) -> ProcessProvenance {
+            ProcessProvenance {
+                pid,
+                start_time_secs: start,
+                executable: None,
+                program: Some(program.into()),
+                owner_uid: Some(owner_uid),
+                parent,
+            }
+        }
+
+        fn scan(rows: Vec<ProcessProvenance>) -> BTreeMap<(u32, u64), ProcessProvenance> {
+            rows.into_iter().map(|row| (row.identity(), row)).collect()
+        }
+
+        fn no_terminal(identity: (u32, u64)) -> SessionEvidence {
+            SessionEvidence {
+                pid: identity.0,
+                start_time_secs: identity.1,
+                pgrp: Some(1),
+                session: Some(1),
+                tty: Some(0),
+                tpgid: Some(1),
+            }
+        }
+
+        fn session(rows: Vec<SessionEvidence>) -> BTreeMap<(u32, u64), SessionEvidence> {
+            rows.into_iter().map(|row| (row.identity(), row)).collect()
+        }
+
+        fn snapshot(identity: (u32, u64), cpu: f32, memory: u64) -> ProcessSnapshot {
+            ProcessSnapshot {
+                pid: identity.0,
+                parent_pid: None,
+                name: "worker".into(),
+                cpu_usage_percent: cpu,
+                memory_bytes: memory,
+                start_time_secs: identity.1,
+            }
+        }
+
+        fn history(members: &[(u32, u64)], ticks: &[(u64, Vec<(f32, u64)>)]) -> ProcessHistory {
+            let mut h = ProcessHistory::new();
+            for &(time, ref values) in ticks {
+                let processes: Vec<_> = members
+                    .iter()
+                    .zip(values)
+                    .map(|(&(pid, start), &(cpu, memory))| snapshot((pid, start), cpu, memory))
+                    .collect();
+                h.record_scan(time, &processes);
+            }
+            h
+        }
+
+        fn idle_ticks(memories: &[u64]) -> Vec<(u64, Vec<(f32, u64)>)> {
+            TIMES
+                .iter()
+                .map(|&time| (time, memories.iter().map(|&bytes| (0.1, bytes)).collect()))
+                .collect()
+        }
+
+        fn evaluate_at(
+            h: &ProcessHistory,
+            rows: &BTreeMap<(u32, u64), ProcessProvenance>,
+            s: &BTreeMap<(u32, u64), SessionEvidence>,
+            now_ms: u64,
+        ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+            let view = EvaluationView {
+                history: h,
+                provenance: rows,
+                session: s,
+                monitor: None,
+                now_ms,
+            };
+            IdleProcessTreeDetector.evaluate(&view, &DetectorConfig::default())
+        }
+
+        fn evaluate(
+            h: &ProcessHistory,
+            rows: &BTreeMap<(u32, u64), ProcessProvenance>,
+            s: &BTreeMap<(u32, u64), SessionEvidence>,
+        ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+            evaluate_at(h, rows, s, 120_001)
+        }
+
+        fn rejection(
+            records: &[EvaluationRecord],
+            identity: (u32, u64),
+        ) -> Option<&RejectionReason> {
+            records
+                .iter()
+                .find(|record| record.identity == identity)
+                .and_then(|record| match &record.outcome {
+                    EvaluationOutcome::Rejected(reason) => Some(reason),
+                    EvaluationOutcome::Reported { .. } => None,
+                })
+        }
+
+        fn acceptance_members() -> Vec<(u32, u64)> {
+            let mut members = vec![HOST, (101, 11)];
+            members.extend((102..=106).map(|pid| (pid, 12)));
+            members
+        }
+
+        fn acceptance_rows() -> Vec<ProcessProvenance> {
+            let mut rows = vec![
+                row(1, 1, 0, ParentContext::NoParent, "launchd"),
+                row(100, 10, 501, parent_of(LAUNCHD), "claude"),
+                row(101, 11, 501, parent_of(HOST), "worker"),
+            ];
+            rows.extend((102..=106).map(|pid| row(pid, 12, 501, parent_of((101, 11)), "mcp")));
+            rows
+        }
+
+        #[test]
+        fn acceptance_fixture_reports_one_tree_and_no_individual_memory() {
+            let members = acceptance_members();
+            let memories = [
+                HOST_BYTES,
+                WORKER_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+            ];
+            let h = history(&members, &idle_ticks(&memories));
+            let rows = scan(acceptance_rows());
+            let s = session(vec![no_terminal(LAUNCHD), no_terminal(HOST)]);
+            let (findings, records) = evaluate(&h, &rows, &s);
+
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let finding = &findings[0];
+            assert_eq!(
+                finding.id,
+                FindingId {
+                    pid: 100,
+                    start_time_secs: 10,
+                    kind: FindingKind::MemoryTree
+                }
+            );
+            // The first sample is cold, so one of the seven ticks lacks CPU.
+            assert_eq!(finding.confidence, Confidence::Medium);
+            assert_eq!(finding.evidence.sample_count, 7);
+            assert_eq!(finding.evidence.span_ms, 120_001);
+            assert_eq!(finding.evidence.tree.as_ref().unwrap().member_count, 7);
+            assert_eq!(finding.evidence.tree.as_ref().unwrap().root_children, 1);
+            let summed: u64 = memories.iter().sum();
+            assert_eq!(
+                finding.evidence.memory.as_ref().unwrap().latest_bytes,
+                summed
+            );
+            assert!(summed >= DEFAULT_MIN_TREE_MEMORY_BYTES);
+            assert!(
+                memories
+                    .iter()
+                    .all(|&bytes| bytes < DEFAULT_MIN_MEMORY_BYTES)
+            );
+            assert!(finding.explanation.len() < 160);
+            assert!(!finding.explanation.contains("worker"));
+            assert!(rejection(&records, HOST).is_none());
+
+            let view = EvaluationView {
+                history: &h,
+                provenance: &rows,
+                session: &s,
+                monitor: None,
+                now_ms: 120_001,
+            };
+            let (individual, _) = IdleMemoryDetector.evaluate(&view, &DetectorConfig::default());
+            assert!(individual.is_empty(), "{individual:?}");
+        }
+
+        #[test]
+        fn root_with_six_children_is_reported_once() {
+            let members: Vec<_> = (200..=206).map(|pid| (pid, 20)).collect();
+            let mut rows = vec![row(200, 20, 501, ParentContext::NoParent, "worker")];
+            rows.extend((201..=206).map(|pid| row(pid, 20, 501, parent_of((200, 20)), "worker")));
+            let rows = scan(rows);
+            let s = BTreeMap::new();
+            let h = history(&members, &idle_ticks(&[24 * 1_048_576; 7]));
+            let (findings, records) = evaluate(&h, &rows, &s);
+
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let evidence = &findings[0].evidence;
+            assert_eq!(evidence.tree.as_ref().unwrap().member_count, 7);
+            assert_eq!(evidence.tree.as_ref().unwrap().root_children, 6);
+            assert_eq!(
+                evidence.memory.as_ref().unwrap().latest_bytes,
+                168 * 1_048_576
+            );
+            assert!(
+                records
+                    .iter()
+                    .filter(|record| matches!(record.outcome, EvaluationOutcome::Reported { .. }))
+                    .count()
+                    == 1
+            );
+        }
+
+        #[test]
+        fn busy_tree_is_rejected_by_cpu() {
+            let members = acceptance_members();
+            let mut ticks = idle_ticks(&[
+                HOST_BYTES,
+                WORKER_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+            ]);
+            ticks[3].1[1].0 = 5.0;
+            let h = history(&members, &ticks);
+            let rows = scan(acceptance_rows());
+            let (findings, records) = evaluate(&h, &rows, &BTreeMap::new());
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::CpuAboveIdleCeiling)
+            );
+        }
+
+        #[test]
+        fn launchd_own_uid_zero_children_produce_no_root() {
+            let members = [(10, 20), (11, 21)];
+            let rows = scan(vec![
+                row(1, 1, 0, ParentContext::NoParent, "launchd"),
+                row(10, 20, 0, parent_of(LAUNCHD), "daemon"),
+                row(11, 21, 0, parent_of(LAUNCHD), "daemon"),
+            ]);
+            let h = history(&members, &idle_ticks(&[100 * 1_048_576; 2]));
+            let (findings, records) = evaluate(&h, &rows, &BTreeMap::new());
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, (10, 20)),
+                Some(&RejectionReason::NotARoot)
+            );
+            assert_eq!(
+                rejection(&records, (11, 21)),
+                Some(&RejectionReason::NotARoot)
+            );
+        }
+
+        #[test]
+        fn pid_only_parent_truncates_the_subtree() {
+            let members = [HOST, (101, 11)];
+            let rows = scan(vec![
+                row(100, 10, 501, ParentContext::NoParent, "worker"),
+                row(101, 11, 501, ParentContext::PidOnly(100), "worker"),
+            ]);
+            let h = history(&members, &idle_ticks(&[100 * 1_048_576; 2]));
+            let (findings, records) = evaluate(&h, &rows, &BTreeMap::new());
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::TreeTooSmall)
+            );
+        }
+
+        #[test]
+        fn reused_pid_is_a_distinct_node() {
+            let members = [HOST, (101, 20), (101, 21), (102, 30), (103, 31)];
+            let rows = scan(vec![
+                row(100, 10, 501, ParentContext::NoParent, "worker"),
+                row(101, 20, 501, parent_of(HOST), "worker"),
+                row(101, 21, 501, parent_of(HOST), "worker"),
+                row(102, 30, 501, parent_of((101, 20)), "worker"),
+                row(103, 31, 501, parent_of((101, 21)), "worker"),
+            ]);
+            let h = history(&members, &idle_ticks(&[40 * 1_048_576; 5]));
+            let (findings, records) = evaluate(&h, &rows, &BTreeMap::new());
+
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].evidence.tree.as_ref().unwrap().member_count, 5);
+            assert_eq!(
+                rejection(&records, (101, 20)),
+                Some(&RejectionReason::NotARoot)
+            );
+            assert_eq!(
+                rejection(&records, (101, 21)),
+                Some(&RejectionReason::NotARoot)
+            );
+        }
+
+        #[test]
+        fn undersized_tree_has_no_finding() {
+            let members = [HOST, (101, 11)];
+            let rows = scan(vec![
+                row(100, 10, 501, ParentContext::NoParent, "worker"),
+                row(101, 11, 501, parent_of(HOST), "worker"),
+            ]);
+            let h = history(&members, &idle_ticks(&[200 * 1_048_576; 2]));
+            let (findings, records) = evaluate(&h, &rows, &BTreeMap::new());
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::TreeTooSmall)
+            );
+        }
+
+        #[test]
+        fn short_tree_span_has_no_finding() {
+            let members = acceptance_members();
+            let ticks = idle_ticks(&[
+                HOST_BYTES,
+                WORKER_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+            ])[..3]
+                .to_vec();
+            let h = history(&members, &ticks);
+            let rows = scan(acceptance_rows());
+            let (findings, records) = evaluate_at(&h, &rows, &BTreeMap::new(), 24_001);
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::TreeSpanTooShort)
+            );
+        }
+
+        #[test]
+        fn missing_tree_cpu_has_no_finding() {
+            let members = acceptance_members();
+            let mut ticks = idle_ticks(&[
+                HOST_BYTES,
+                WORKER_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+            ]);
+            ticks[1].1[1].0 = f32::NAN;
+            ticks[2].1[1].0 = f32::NAN;
+            let h = history(&members, &ticks);
+            let rows = scan(acceptance_rows());
+            let (findings, records) = evaluate(&h, &rows, &BTreeMap::new());
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::TreeCpuIncomplete)
+            );
+        }
+
+        #[test]
+        fn one_incomplete_cpu_tick_caps_confidence() {
+            let members = acceptance_members();
+            let memories = [
+                HOST_BYTES,
+                WORKER_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+            ];
+            let mut ticks = idle_ticks(&memories);
+            ticks.push((
+                144_001,
+                memories.iter().map(|&bytes| (0.1, bytes)).collect(),
+            ));
+            ticks[2].1[1].0 = f32::NAN;
+            let h = history(&members, &ticks);
+            let rows = scan(acceptance_rows());
+            let s = session(vec![no_terminal(LAUNCHD), no_terminal(HOST)]);
+            let (findings, _) = evaluate_at(&h, &rows, &s, 144_001);
+
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].confidence, Confidence::Medium);
+            assert_eq!(findings[0].evidence.cpu.as_ref().unwrap().valid_samples, 6);
+        }
+
+        #[test]
+        fn tree_kind_is_not_action_eligible() {
+            assert!(!FindingKind::MemoryTree.action_eligible());
+        }
     }
 }
