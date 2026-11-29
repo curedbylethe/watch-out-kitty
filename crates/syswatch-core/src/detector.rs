@@ -333,24 +333,6 @@ impl Detector for IdleProcessTreeDetector {
             .collect();
         let forest = tree::build_forest(view.provenance, view.session, view.monitor);
 
-        // Latest member memory and CPU validity, both at or before now_ms.
-        let mut rss_bytes = BTreeMap::new();
-        let mut cpu_valid = BTreeSet::new();
-        for record in view.history.iter() {
-            let Some(latest) = record
-                .observations()
-                .iter()
-                .filter(|observation| observation.timestamp_ms <= view.now_ms)
-                .max_by_key(|observation| observation.timestamp_ms)
-            else {
-                continue;
-            };
-            rss_bytes.insert(record.identity(), latest.memory_bytes);
-            if latest.cpu_usage_percent.is_some_and(f32::is_finite) {
-                cpu_valid.insert(record.identity());
-            }
-        }
-
         let identities: BTreeSet<_> = view
             .history
             .iter()
@@ -419,7 +401,9 @@ impl Detector for IdleProcessTreeDetector {
                 ));
                 continue;
             }
-            let Some(members) = tree::traverse(&forest, identity, &rss_bytes, &cpu_valid) else {
+            let Some(members) =
+                tree::traverse(&forest, identity, &BTreeMap::new(), &BTreeSet::new())
+            else {
                 records.push(reject(RejectionReason::NotARoot, Some(newest_ms)));
                 continue;
             };
@@ -440,21 +424,10 @@ impl Detector for IdleProcessTreeDetector {
                 ));
                 continue;
             }
-            if coverage.span_ms < config.min_tree_span_ms {
-                records.push(reject(
-                    RejectionReason::TreeSpanTooShort,
-                    Some(coverage.latest_ms),
-                ));
-                continue;
-            }
-            if view.now_ms.saturating_sub(coverage.latest_ms) > config.max_staleness_ms {
-                records.push(reject(
-                    RejectionReason::StaleObservation,
-                    Some(coverage.latest_ms),
-                ));
-                continue;
-            }
-
+            // Span and staleness rest on ticks that carried a complete CPU
+            // sample: a missing or non-finite sample must not refresh evidence.
+            let mut first_cpu_ms = None;
+            let mut last_cpu_ms = None;
             let mut cpu_sum = 0.0_f64;
             let mut cpu_max = 0.0_f32;
             let mut cpu_ticks = 0;
@@ -463,13 +436,30 @@ impl Detector for IdleProcessTreeDetector {
                 let Some(cpu) = tick.summed_cpu_percent else {
                     continue;
                 };
+                first_cpu_ms.get_or_insert(tick.timestamp_ms);
+                last_cpu_ms = Some(tick.timestamp_ms);
                 if cpu > config.max_idle_cpu_percent {
                     busy_at = Some(tick.timestamp_ms);
-                    break;
+                    continue;
                 }
                 cpu_sum += f64::from(cpu);
                 cpu_max = cpu_max.max(cpu);
                 cpu_ticks += 1;
+            }
+            let (Some(first_cpu_ms), Some(last_cpu_ms)) = (first_cpu_ms, last_cpu_ms) else {
+                records.push(reject(
+                    RejectionReason::TreeCpuIncomplete,
+                    Some(coverage.latest_ms),
+                ));
+                continue;
+            };
+            if last_cpu_ms.saturating_sub(first_cpu_ms) < config.min_tree_span_ms {
+                records.push(reject(RejectionReason::TreeSpanTooShort, Some(last_cpu_ms)));
+                continue;
+            }
+            if view.now_ms.saturating_sub(last_cpu_ms) > config.max_staleness_ms {
+                records.push(reject(RejectionReason::StaleObservation, Some(last_cpu_ms)));
+                continue;
             }
             if let Some(at) = busy_at {
                 records.push(reject(RejectionReason::CpuAboveIdleCeiling, Some(at)));
@@ -2058,6 +2048,69 @@ mod tests {
         }
 
         #[test]
+        fn invalid_cpu_sample_does_not_refresh_staleness() {
+            let members = acceptance_members();
+            let memories = [
+                HOST_BYTES,
+                WORKER_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+            ];
+            let mut ticks = idle_ticks(&memories);
+            // Past the staleness bound, one member's CPU is not finite: the tick
+            // must not refresh the idle evidence.
+            ticks.push((
+                200_000,
+                memories.iter().map(|&bytes| (0.1, bytes)).collect(),
+            ));
+            ticks.last_mut().expect("pushed").1[3].0 = f32::NAN;
+            let h = history(&members, &ticks);
+            let rows = scan(acceptance_rows());
+            let s = session(vec![no_terminal(LAUNCHD), no_terminal(HOST)]);
+
+            let (findings, records) = evaluate_at(&h, &rows, &s, 200_000);
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::StaleObservation)
+            );
+        }
+
+        #[test]
+        fn cold_first_tick_does_not_lengthen_cpu_span() {
+            let members = acceptance_members();
+            let memories = [
+                HOST_BYTES,
+                WORKER_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+            ];
+            let times = [0, 119_995, 119_996, 119_997, 119_998, 119_999, 120_000];
+            let ticks: Vec<_> = times
+                .iter()
+                .map(|&time| (time, memories.iter().map(|&bytes| (0.1, bytes)).collect()))
+                .collect();
+            let h = history(&members, &ticks);
+            let rows = scan(acceptance_rows());
+            let s = session(vec![no_terminal(LAUNCHD), no_terminal(HOST)]);
+
+            let (findings, records) = evaluate_at(&h, &rows, &s, 120_000);
+
+            assert!(findings.is_empty(), "{findings:?}");
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::TreeSpanTooShort)
+            );
+        }
+
+        #[test]
         fn root_with_six_children_is_reported_once() {
             let members: Vec<_> = (200..=206).map(|pid| (pid, 20)).collect();
             let mut rows = vec![row(200, 20, 501, ParentContext::NoParent, "worker")];
@@ -2216,7 +2269,8 @@ mod tests {
         #[test]
         fn missing_tree_cpu_has_no_finding() {
             let members = acceptance_members();
-            let mut ticks = idle_ticks(&[
+            let times = [0_u64, 24_001, 48_001, 72_001, 96_001, 120_001, 144_001];
+            let memories = [
                 HOST_BYTES,
                 WORKER_BYTES,
                 CHILD_BYTES,
@@ -2224,12 +2278,18 @@ mod tests {
                 CHILD_BYTES,
                 CHILD_BYTES,
                 CHILD_BYTES,
-            ]);
-            ticks[1].1[1].0 = f32::NAN;
+            ];
+            // The valid CPU ticks still span the floor; too few of them is the
+            // reason this tree has no finding.
+            let mut ticks: Vec<(u64, Vec<(f32, u64)>)> = times
+                .iter()
+                .map(|&time| (time, memories.iter().map(|&bytes| (0.1, bytes)).collect()))
+                .collect();
             ticks[2].1[1].0 = f32::NAN;
+            ticks[3].1[1].0 = f32::NAN;
             let h = history(&members, &ticks);
             let rows = scan(acceptance_rows());
-            let (findings, records) = evaluate(&h, &rows, &BTreeMap::new());
+            let (findings, records) = evaluate_at(&h, &rows, &BTreeMap::new(), 144_001);
 
             assert!(findings.is_empty(), "{findings:?}");
             assert_eq!(
