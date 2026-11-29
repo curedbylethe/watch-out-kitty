@@ -393,6 +393,7 @@ fn rejection_reason_text(reason: &RejectionReason) -> String {
         RejectionReason::MemoryBelowFloor => "memory below floor".to_owned(),
         RejectionReason::CpuAboveIdleCeiling => "CPU above idle ceiling".to_owned(),
         RejectionReason::AttachmentNotDetached => "attachment not detached".to_owned(),
+        RejectionReason::NoShellWrapper => "no shell wrapper in the ancestry".to_owned(),
         RejectionReason::AttachmentUnknown(gap) => {
             format!("attachment unknown: {}", attachment_gap_text(gap))
         }

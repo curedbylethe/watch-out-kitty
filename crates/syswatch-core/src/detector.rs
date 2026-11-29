@@ -397,12 +397,17 @@ impl Detector for DetachedContextDetector {
                 continue;
             }
             match &report.attachment.verdict {
-                AttachmentVerdict::Detached => {}
+                AttachmentVerdict::NonInteractiveWrapper => {}
+                AttachmentVerdict::Detached => {
+                    // A launchd agent with no shell in its chain is normal.
+                    records.push(reject(RejectionReason::NoShellWrapper));
+                    continue;
+                }
                 AttachmentVerdict::Unknown(gap) => {
                     records.push(reject(RejectionReason::AttachmentUnknown(*gap)));
                     continue;
                 }
-                AttachmentVerdict::Interactive | AttachmentVerdict::NonInteractiveWrapper => {
+                AttachmentVerdict::Interactive => {
                     records.push(reject(RejectionReason::AttachmentNotDetached));
                     continue;
                 }
@@ -716,7 +721,9 @@ mod tests {
             monitor: eligibility::monitor_identity(rows),
             now_ms,
         };
-        IdleMemoryDetector.evaluate(&view, &DetectorConfig::default()).0
+        IdleMemoryDetector
+            .evaluate(&view, &DetectorConfig::default())
+            .0
     }
 
     #[test]
@@ -964,9 +971,7 @@ mod tests {
     /// intervals, so a jittered run counts and a missed tick does not.
     fn detached_samples(cpu: f32, memory: u64) -> Vec<(u64, f32, u64)> {
         const SAMPLE_GAP_MS: u64 = DEFAULT_SCAN_INTERVAL_MS + 40;
-        (0..=60)
-            .map(|i| (i * SAMPLE_GAP_MS, cpu, memory))
-            .collect()
+        (0..=60).map(|i| (i * SAMPLE_GAP_MS, cpu, memory)).collect()
     }
 
     fn detached_history(samples: &[(u64, f32, u64)]) -> ProcessHistory {
@@ -993,7 +998,13 @@ mod tests {
                     start_time_secs: 1,
                 }
             };
-            let program = if i + 1 == hops { "launchd" } else { "helper" };
+            let program = if i == 0 {
+                "zsh"
+            } else if i + 1 == hops {
+                "launchd"
+            } else {
+                "helper"
+            };
             rows.push(provenance(pid, 1, Some(501), parent, program));
         }
         rows.push(provenance(
@@ -1291,7 +1302,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_and_shell_wrapped_processes_are_not_detached() {
+    fn interactive_processes_are_not_detached_but_shell_wrappers_are() {
         let samples = detached_samples(2.5, DEFAULT_MIN_MEMORY_BYTES);
         let history = detached_history(&samples);
         let rows = detached_rows(1);
@@ -1306,9 +1317,12 @@ mod tests {
             RejectionReason::NotReportable(vec![
                 ReportReason::InteractiveTerminal,
                 ReportReason::InteractiveAncestorTerminal,
+                ReportReason::AncestorTerminalProgram,
             ])
         );
 
+        // launchd -> zsh -> worker, no terminal anywhere: the shell marks the
+        // chain as suspicious rather than excusing it.
         let mut wrapped = BTreeMap::new();
         wrapped.insert(
             (42, 1),
@@ -1327,25 +1341,79 @@ mod tests {
             (50, 1),
             provenance(50, 1, Some(501), ParentContext::NoParent, "zsh"),
         );
-        assert_eq!(
-            rejection_for(
-                &history,
-                &wrapped,
-                &detached_session(&[42, 50], Some(0)),
-                300_000
-            ),
-            RejectionReason::AttachmentNotDetached
+        let (findings, _) = run_detached(
+            &history,
+            &wrapped,
+            &detached_session(&[42, 50], Some(0)),
+            302_400,
         );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id.reference(), "42-1-detached");
+    }
+
+    #[test]
+    fn regression_fixture_yields_one_detached_finding() {
+        // launchd -> Claude host -> Claude worker -> zsh -> Python server,
+        // with no controlling terminal anywhere in the chain.
+        let mut rows = BTreeMap::new();
+        rows.insert(
+            (42, 1),
+            provenance(
+                42,
+                1,
+                Some(501),
+                ParentContext::Resolved {
+                    pid: 53,
+                    start_time_secs: 1,
+                },
+                "python3",
+            ),
+        );
+        for (pid, parent, program) in [
+            (53, 52, "zsh"),
+            (52, 51, "claude"),
+            (51, 50, "claude"),
+            (50, 0, "launchd"),
+        ] {
+            let parent = if parent == 0 {
+                ParentContext::NoParent
+            } else {
+                ParentContext::Resolved {
+                    pid: parent,
+                    start_time_secs: 1,
+                }
+            };
+            rows.insert((pid, 1), provenance(pid, 1, Some(501), parent, program));
+        }
+        let history = detached_history(&detached_samples(2.5, DEFAULT_MIN_MEMORY_BYTES));
+        let session = detached_session(&[42, 50, 51, 52, 53], Some(0));
+
+        let (findings, _) = run_detached(&history, &rows, &session, 302_400);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id.reference(), "42-1-detached");
     }
 
     #[test]
     fn normal_launchd_service_stays_silent() {
-        let history = detached_history(&detached_samples(0.0, 1_024));
-        let rows = detached_rows(1);
+        let history = detached_history(&detached_samples(2.5, DEFAULT_MIN_MEMORY_BYTES));
+        // A launchd agent with no shell anywhere in its chain is normal.
+        let rows = scan(vec![
+            provenance(
+                42,
+                1,
+                Some(501),
+                ParentContext::Resolved {
+                    pid: 50,
+                    start_time_secs: 1,
+                },
+                "agent",
+            ),
+            provenance(50, 1, Some(501), ParentContext::NoParent, "launchd"),
+        ]);
         let session = detached_session(&[42, 50], Some(0));
         assert_eq!(
             rejection_for(&history, &rows, &session, 302_400),
-            RejectionReason::NoDetachedCorroborator
+            RejectionReason::NoShellWrapper
         );
         assert_eq!(
             rejection_for(&history, &rows, &BTreeMap::new(), 302_400),
@@ -1385,7 +1453,20 @@ mod tests {
         let mut rows = BTreeMap::new();
         rows.insert(
             (42, 1_000),
-            provenance(42, 1_000, Some(501), ParentContext::NoParent, "worker"),
+            provenance(
+                42,
+                1_000,
+                Some(501),
+                ParentContext::Resolved {
+                    pid: 50,
+                    start_time_secs: 1,
+                },
+                "worker",
+            ),
+        );
+        rows.insert(
+            (50, 1),
+            provenance(50, 1, Some(501), ParentContext::NoParent, "zsh"),
         );
         let mut reuse = process(0.0, 1_024);
         reuse.start_time_secs = 2_000;
@@ -1393,7 +1474,16 @@ mod tests {
         history.record_scan(302_410, &[reuse]);
         rows.insert(
             (42, 2_000),
-            provenance(42, 2_000, Some(501), ParentContext::NoParent, "worker"),
+            provenance(
+                42,
+                2_000,
+                Some(501),
+                ParentContext::Resolved {
+                    pid: 50,
+                    start_time_secs: 1,
+                },
+                "worker",
+            ),
         );
         let session: BTreeMap<_, _> = rows
             .keys()
@@ -1401,7 +1491,7 @@ mod tests {
                 (
                     *identity,
                     SessionEvidence {
-                        pid: 42,
+                        pid: identity.0,
                         start_time_secs: identity.1,
                         pgrp: None,
                         session: None,
