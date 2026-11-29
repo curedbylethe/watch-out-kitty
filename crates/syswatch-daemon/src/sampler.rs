@@ -5,12 +5,12 @@ use syswatch_core::provenance::ProcessProvenance;
 use syswatch_core::session::SessionEvidence;
 use syswatch_core::{
     AggregateSnapshot, Collector, DetachedContextDetector, Detector, DetectorConfig,
-    EvaluationView, IdleMemoryDetector, IdleProcessTreeDetector, ProcessHistory, ProcessSnapshot,
-    SuggestionsSnapshot, eligibility::monitor_identity, findings,
+    EvaluationView, IdleAbandonmentDetector, IdleMemoryDetector, IdleProcessTreeDetector,
+    ProcessHistory, ProcessSnapshot, SuggestionsSnapshot, eligibility::monitor_identity, findings,
 };
 
 /// Number of detectors in the sampling array; also bounds the explain cache.
-pub(crate) const DETECTOR_COUNT: usize = 3;
+pub(crate) const DETECTOR_COUNT: usize = 4;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessScan {
@@ -114,6 +114,7 @@ impl Sampler for LiveSampler {
                 &IdleMemoryDetector,
                 &DetachedContextDetector,
                 &IdleProcessTreeDetector,
+                &IdleAbandonmentDetector,
             ];
             let mut findings = Vec::new();
             for detector in detectors {

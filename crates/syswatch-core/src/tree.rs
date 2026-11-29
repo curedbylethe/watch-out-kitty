@@ -230,7 +230,8 @@ pub struct OverlapDecision {
     pub kept: FindingId,
 }
 
-/// Drops nested tree findings and individual findings covered by a reported tree.
+/// Drops nested tree findings, trees covered by an abandonment finding, and
+/// individual findings covered by a reported tree.
 ///
 /// Reported roots are the `MemoryTree` identities present on entry. Ancestry is
 /// walked over validated edges without a depth cap, so a deep member cannot sit
@@ -240,21 +241,37 @@ pub fn suppress_overlaps(
     provenance: &BTreeMap<(u32, u64), ProcessProvenance>,
 ) -> Vec<OverlapDecision> {
     let mut tree_ids: BTreeMap<(u32, u64), FindingId> = BTreeMap::new();
+    let mut abandonment_ids: BTreeMap<(u32, u64), FindingId> = BTreeMap::new();
     for finding in findings.iter() {
-        if finding.id.kind == FindingKind::MemoryTree {
-            tree_ids.insert(finding.id.identity(), finding.id);
+        match finding.id.kind {
+            FindingKind::MemoryTree => {
+                tree_ids.insert(finding.id.identity(), finding.id);
+            }
+            FindingKind::Abandoned => {
+                abandonment_ids.insert(finding.id.identity(), finding.id);
+            }
+            _ => {}
         }
     }
 
     let mut decisions = Vec::new();
     findings.retain(|finding| match finding.id.kind {
         FindingKind::MemoryTree => {
+            let identity = finding.id.identity();
+            let ancestors = full_ancestry(provenance, identity);
             // Nearest-first ancestry reversed: the outermost reported root wins.
-            match full_ancestry(provenance, finding.id.identity())
+            let kept = ancestors
                 .iter()
                 .rev()
                 .find_map(|ancestor| tree_ids.get(ancestor).copied())
-            {
+                .or_else(|| {
+                    ancestors
+                        .iter()
+                        .rev()
+                        .chain(std::iter::once(&identity))
+                        .find_map(|node| abandonment_ids.get(node).copied())
+                });
+            match kept {
                 Some(kept) => {
                     decisions.push(OverlapDecision {
                         removed: finding.id,
