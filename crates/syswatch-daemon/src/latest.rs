@@ -516,6 +516,9 @@ mod tests {
         assert!(stored.iter().any(|record| {
             record.identity == ((limit - 1) as u32, 1) && record.kind == FindingKind::MemoryTree
         }));
+        assert!(stored.iter().any(|record| {
+            record.identity == ((limit - 1) as u32, 1) && record.kind == FindingKind::Abandoned
+        }));
         assert!(
             !stored
                 .iter()

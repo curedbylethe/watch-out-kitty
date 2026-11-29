@@ -189,8 +189,9 @@ mod tests {
 
         history.record_scan(300, &[process(8, 10, "other", 1.0, 30)]);
         assert!(history.get((7, 10)).is_none());
+        history.record_scan(400, &[process(7, 10, "worker", 1.0, 20)]);
         assert_eq!(
-            history.get((8, 10)).unwrap().parent_transition(),
+            history.get((7, 10)).unwrap().parent_transition(),
             (None, None)
         );
     }
