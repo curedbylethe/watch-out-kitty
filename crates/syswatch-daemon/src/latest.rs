@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use syswatch_core::advisory::ReportState;
 use syswatch_core::explain::{
     DetectorEvaluation, Disposition, Explanation, ExplanationQuery, ReportVerdict, Resolution,
 };
@@ -131,8 +130,7 @@ impl LatestSnapshot {
             }
         };
 
-        let mut state = ReportState::Reportable;
-        let mut reasons = Vec::new();
+        let mut report = None;
         let mut evaluations = Vec::new();
         if let Resolution::Resolved {
             start_time_secs: start,
@@ -140,10 +138,10 @@ impl LatestSnapshot {
         } = &resolution
         {
             let identity = (pid, *start);
-            if let Some(assessment) = scan.report.get(&identity) {
-                state = assessment.state;
-                reasons = assessment.reasons.clone();
-            }
+            report = scan.report.get(&identity).map(|assessment| ReportVerdict {
+                state: assessment.state,
+                reasons: assessment.reasons.clone(),
+            });
             for record in self
                 .evaluations
                 .iter()
@@ -192,7 +190,7 @@ impl LatestSnapshot {
                 start_time_secs,
             },
             resolution,
-            report: ReportVerdict { state, reasons },
+            report,
             evaluations,
             dispositions,
         })
@@ -545,17 +543,13 @@ mod tests {
             ],
         ));
         let suppressed = latest.explanation(42, None).unwrap();
-        assert_eq!(suppressed.report.state, ReportState::Suppressed);
-        assert_eq!(
-            suppressed.report.reasons,
-            [ReportReason::InteractiveTerminal]
-        );
+        let report = suppressed.report.unwrap();
+        assert_eq!(report.state, ReportState::Suppressed);
+        assert_eq!(report.reasons, [ReportReason::InteractiveTerminal]);
         let reportable = latest.explanation(43, None).unwrap();
-        assert_eq!(reportable.report.state, ReportState::Reportable);
-        assert_eq!(
-            reportable.report.reasons,
-            [ReportReason::MissingSessionEvidence]
-        );
+        let report = reportable.report.unwrap();
+        assert_eq!(report.state, ReportState::Reportable);
+        assert_eq!(report.reasons, [ReportReason::MissingSessionEvidence]);
     }
 
     #[test]
@@ -621,6 +615,7 @@ mod tests {
         ));
         let explanation = latest.explanation(99, None).unwrap();
         assert_eq!(explanation.resolution, Resolution::NotObserved);
+        assert_eq!(explanation.report, None);
         assert!(explanation.evaluations.is_empty());
         assert!(explanation.dispositions.is_empty());
     }
@@ -683,10 +678,9 @@ mod tests {
             vec![],
             vec![],
         ));
-        assert_eq!(
-            latest.explanation(42, Some(3)).unwrap().resolution,
-            Resolution::StartTimeMismatch
-        );
+        let mismatch = latest.explanation(42, Some(3)).unwrap();
+        assert_eq!(mismatch.resolution, Resolution::StartTimeMismatch);
+        assert_eq!(mismatch.report, None);
         assert_eq!(
             latest.explanation(42, None).unwrap().resolution,
             Resolution::Ambiguous {

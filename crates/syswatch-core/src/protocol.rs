@@ -992,10 +992,10 @@ mod tests {
                 pid: 42,
                 start_time_secs: 5,
             },
-            report: ReportVerdict {
+            report: Some(ReportVerdict {
                 state: ReportState::Reportable,
                 reasons: vec![],
-            },
+            }),
             evaluations: vec![DetectorEvaluation {
                 kind: crate::FindingKind::Memory,
                 outcome: EvaluationOutcome::Reported {
