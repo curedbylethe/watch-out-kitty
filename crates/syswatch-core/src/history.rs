@@ -1,3 +1,8 @@
+//! Bounded per-identity process history. An observed parentage change is recorded as one
+//! transition, not as a per-tick parentage log; the transition is kept across the identity's
+//! absence and return because it describes the observed lifetime. Tree membership is not
+//! recomputed here.
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,6 +65,119 @@ mod tests {
         let record = history.get((7, 10)).unwrap();
         assert_eq!(record.name, "latest");
         assert_eq!(record.parent_pid, Some(3));
+    }
+
+    #[test]
+    fn parent_change_is_recorded_with_the_tick_that_observed_it() {
+        let mut history = ProcessHistory::new();
+        let mut first = process(7, 10, "worker", 1.0, 20);
+        first.parent_pid = Some(1);
+        history.record_scan(100, &[first]);
+        let mut changed = process(7, 10, "worker", 1.0, 20);
+        changed.parent_pid = Some(2);
+        history.record_scan(200, &[changed]);
+
+        let record = history.get((7, 10)).unwrap();
+        assert_eq!(record.parent_pid, Some(2));
+        assert_eq!(record.parent_transition(), (Some(1), Some(200)));
+    }
+
+    #[test]
+    fn first_observation_records_no_transition() {
+        let mut history = ProcessHistory::new();
+        let mut first = process(7, 10, "worker", 1.0, 20);
+        first.parent_pid = Some(1);
+        history.record_scan(100, &[first.clone()]);
+
+        let record = history.get((7, 10)).unwrap();
+        assert_eq!(record.parent_pid, Some(1));
+        assert_eq!(record.parent_transition(), (None, None));
+
+        let mut created = process(7, 10, "worker", 1.0, 20);
+        created.parent_pid = Some(1);
+        let mut duplicate = process(7, 10, "worker", 1.0, 20);
+        duplicate.parent_pid = Some(2);
+        let mut same_scan = ProcessHistory::new();
+        same_scan.record_scan(100, &[created, duplicate]);
+        assert_eq!(
+            same_scan.get((7, 10)).unwrap().parent_transition(),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn repeated_equal_parent_records_no_transition() {
+        let mut history = ProcessHistory::new();
+        let mut first = process(7, 10, "worker", 1.0, 20);
+        first.parent_pid = Some(1);
+        history.record_scan(100, &[first.clone()]);
+        history.record_scan(200, &[first.clone()]);
+        history.record_scan(300, &[first]);
+
+        let record = history.get((7, 10)).unwrap();
+        assert_eq!(record.parent_pid, Some(1));
+        assert_eq!(record.parent_transition(), (None, None));
+    }
+
+    #[test]
+    fn transition_survives_a_disappearance_and_return() {
+        let mut history = ProcessHistory::new();
+        let mut first = process(7, 10, "worker", 1.0, 20);
+        first.parent_pid = Some(1);
+        history.record_scan(100, &[first]);
+        let mut changed = process(7, 10, "worker", 1.0, 20);
+        changed.parent_pid = Some(2);
+        history.record_scan(200, &[changed]);
+        history.record_scan(300, &[]);
+        let mut returning = process(7, 10, "worker", 1.0, 20);
+        returning.parent_pid = Some(2);
+        history.record_scan(400, &[returning]);
+
+        let record = history.get((7, 10)).unwrap();
+        assert_eq!(record.disappeared_at_ms, None);
+        assert_eq!(record.parent_pid, Some(2));
+        assert_eq!(record.parent_transition(), (Some(1), Some(200)));
+    }
+
+    #[test]
+    fn evicted_identity_carries_no_transition() {
+        let mut history = ProcessHistory::with_limits(limits(1, 10, 10_000));
+        let mut first = process(7, 10, "worker", 1.0, 20);
+        first.parent_pid = Some(1);
+        history.record_scan(100, &[first]);
+        let mut changed = process(7, 10, "worker", 1.0, 20);
+        changed.parent_pid = Some(2);
+        history.record_scan(200, &[changed]);
+        assert_eq!(
+            history.get((7, 10)).unwrap().parent_transition(),
+            (Some(1), Some(200))
+        );
+
+        history.record_scan(300, &[process(8, 10, "other", 1.0, 30)]);
+        assert!(history.get((7, 10)).is_none());
+        assert_eq!(
+            history.get((8, 10)).unwrap().parent_transition(),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn pid_reuse_produces_a_separate_record_without_a_transition() {
+        let mut history = ProcessHistory::new();
+        let mut old = process(7, 10, "old", 1.0, 20);
+        old.parent_pid = Some(1);
+        history.record_scan(100, &[old]);
+        let mut reused = process(7, 11, "new", 1.0, 30);
+        reused.parent_pid = Some(2);
+        history.record_scan(200, &[reused]);
+
+        assert_eq!(history.len(), 2);
+        let old_record = history.get((7, 10)).unwrap();
+        assert_eq!(old_record.parent_pid, Some(1));
+        assert_eq!(old_record.parent_transition(), (None, None));
+        let new_record = history.get((7, 11)).unwrap();
+        assert_eq!(new_record.parent_pid, Some(2));
+        assert_eq!(new_record.parent_transition(), (None, None));
     }
 
     #[test]
@@ -415,6 +533,10 @@ pub struct ProcessRecord {
     pub name: String,
     /// Latest observed parent process identifier.
     pub parent_pid: Option<u32>,
+    /// Parent PID seen before the most recent change, or `None` if no change was observed.
+    pub previous_parent_pid: Option<u32>,
+    /// Tick that observed the most recent parent change, or `None` if none was observed.
+    pub parent_changed_at_ms: Option<u64>,
     /// Earliest scan timestamp for this identity.
     pub first_seen_ms: u64,
     /// Latest scan timestamp for this identity.
@@ -428,6 +550,11 @@ impl ProcessRecord {
     /// Returns this process's stable identity.
     pub fn identity(&self) -> (u32, u64) {
         (self.pid, self.start_time_secs)
+    }
+
+    /// Returns the parent PID from before the latest change and the tick that observed it.
+    pub fn parent_transition(&self) -> (Option<u32>, Option<u64>) {
+        (self.previous_parent_pid, self.parent_changed_at_ms)
     }
 
     /// Returns observations in scan ingestion order.
@@ -467,6 +594,7 @@ impl ProcessHistory {
     /// Records every process in one completed process scan.
     pub fn record_scan(&mut self, timestamp_ms: u64, processes: &[ProcessSnapshot]) {
         let identities: BTreeSet<_> = processes.iter().map(ProcessSnapshot::identity).collect();
+        let mut created_this_scan = BTreeSet::new();
         if self.last_scan_ms.is_some() {
             for (identity, record) in &mut self.records {
                 if timestamp_ms >= record.last_seen_ms
@@ -489,11 +617,14 @@ impl ProcessHistory {
                         memory_bytes: process.memory_bytes,
                         non_interactive_wrapper: false,
                     });
+                    created_this_scan.insert(identity);
                     entry.insert(ProcessRecord {
                         pid: process.pid,
                         start_time_secs: process.start_time_secs,
                         name: process.name.clone(),
                         parent_pid: process.parent_pid,
+                        previous_parent_pid: None,
+                        parent_changed_at_ms: None,
                         first_seen_ms: timestamp_ms,
                         last_seen_ms: timestamp_ms,
                         disappeared_at_ms: None,
@@ -505,6 +636,13 @@ impl ProcessHistory {
                     record.first_seen_ms = record.first_seen_ms.min(timestamp_ms);
                     record.last_seen_ms = record.last_seen_ms.max(timestamp_ms);
                     record.name.clone_from(&process.name);
+                    if !created_this_scan.contains(&identity)
+                        && record.parent_pid.is_some()
+                        && record.parent_pid != process.parent_pid
+                    {
+                        record.previous_parent_pid = record.parent_pid;
+                        record.parent_changed_at_ms = Some(timestamp_ms);
+                    }
                     record.parent_pid = process.parent_pid;
                     record.disappeared_at_ms = None;
                     record.observations.push_back(ProcessObservation {
