@@ -90,12 +90,12 @@ wok --version
 - `suggestions` prints the daemon's cached advisory findings: a reference, confidence, process name and explanation, then the ages of the evaluation and the process data. Before there is enough history it prints `still collecting evidence: …`; with nothing to report it prints `(no current suggestions)`.
 - `explain <pid> [--start <secs>]` prints why one observed PID did or did not become a finding. It reads the cached tick and gives evidence, not permission for a process action. Use `--start` when a PID has been reused.
 - `dismiss <reference>` hides one served finding for this daemon's lifetime. The dismissal is in memory and expires when that identity leaves a process sample.
-- `inspect <reference>` prints the cached evidence for one finding, selected by its full reference `<pid>-<start_time_secs>-<kind>`; the kind is `cpu`, `memory`, `tree` or `detached`. A `tree` finding reports an idle process tree whose members jointly hold memory that no single member would trigger on; it is advisory only and never actionable.
-- `close <reference>` previews one finding and, only after you type `yes`, asks the daemon to request one SIGTERM. It refuses every advisory-only kind — `cpu`, `tree` and `detached` — because none is actionable. See [Closing a process](#closing-a-process).
+- `inspect <reference>` prints the cached evidence for one finding, selected by its full reference `<pid>-<start_time_secs>-<kind>`; the kind is `cpu`, `memory`, `tree`, `detached` or `abandonment`. A `tree` finding reports an idle process tree whose members jointly hold memory that no single member would trigger on; it is advisory only and never actionable. An `abandonment` finding reports a long-lived idle tree whose parent identity changed or disappeared, without requiring a large memory total; it is advisory only and never proof of abandonment or permission to act.
+- `close <reference>` previews one finding and, only after you type `yes`, asks the daemon to request one SIGTERM. It refuses every advisory-only kind — `cpu`, `tree`, `detached` and `abandonment` — because none is actionable. See [Closing a process](#closing-a-process).
 - `update dismiss` silences the current update notice. It prints `dismissed update notice for 1.2.3`, or `no update to dismiss` when the daemon reports no newer release.
 - `--version` prints the build version, for example `wok 0.1.0`.
 
-A noninteractive shell wrapper no longer hides an otherwise warranted finding: an advisory describes observed evidence and invites inspection, never abandonment or a process action.
+A noninteractive shell wrapper no longer hides an otherwise warranted finding: an advisory describes observed evidence and invites inspection, never proof of abandonment or a process action.
 `wok --help`, `wok -h` and `wok help` print the same block: the commands, the global options and the exit codes. Every command answers `-h`/`--help` with its own block, `wok help <COMMAND>` prints one command's block, and `-v` is not a version flag; use `-V` or `--version`.
 
 Exit status is `0` for success, `1` for a runtime failure such as a missing daemon, and `2` for a usage error.
@@ -158,7 +158,7 @@ Neither key touches a process. Neither mapping sends a signal or runs `wok close
 
 ### Closing a process
 
-`wok close <reference>` is the only command that can lead to a signal. It refuses every advisory-only kind — `cpu`, `tree` and `detached` — because none is actionable. It previews the finding first and needs an interactive terminal. Only the exact line `yes` continues; empty input, end of input, `y`, `YES` and padded input abort and send nothing. A refused preview prints `nothing was executed; no signal was sent`.
+`wok close <reference>` is the only command that can lead to a signal. It refuses every advisory-only kind — `cpu`, `tree`, `detached` and `abandonment` — because none is actionable. It previews the finding first and needs an interactive terminal. Only the exact line `yes` continues; empty input, end of input, `y`, `YES` and padded input abort and send nothing. A refused preview prints `nothing was executed; no signal was sent`.
 
 The daemon revalidates the process at delivery and requests at most one SIGTERM. It never sends SIGKILL, retries, escalates, or acts on several processes. `close` exits `0` only when the daemon accepted a SIGTERM request, `1` when it aborted, denied, failed, or could not reach the daemon, and `2` for a usage error.
 

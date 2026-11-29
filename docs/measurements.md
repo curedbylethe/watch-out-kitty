@@ -32,9 +32,10 @@ socket.
 An advisory finding describes a process identity, finding kind, confidence,
 observation time, explanation, and evidence aggregated from retained process
 history samples. Evidence covers sampled CPU and memory activity; a detached
-finding also records its corroborator and run length. The kind is `cpu`, `memory`,
-`tree` or `detached`. Only `memory` is action-eligible; the other kinds are
-read-only advice.
+finding also records its corroborator and run length, and an abandonment finding
+records its classified signals and aggregates. The kind is `cpu`, `memory`,
+`tree`, `detached` or `abandonment`. Only `memory` is action-eligible; the other
+kinds are read-only advice.
 
 Confidence describes evidence coverage for the finding's kind. Low means fewer
 than two retained observations support the finding, or no valid measurement
@@ -76,8 +77,9 @@ This exclusion affects advice only. The `processes` reply and `wok top` still
 include the process; the reply keeps its reported `start_time_secs`. Explanations
 omit process names; any renderer adding them must sanitize them as `report.rs`
 does. Findings
-do not claim a process is safe or safe to terminate. The detector does not
-detect orphaned, stale, or abandoned processes and performs no process control.
+do not claim a process is safe or safe to terminate. The idle-memory and
+detached-context detectors do not declare a process orphaned, stale, or abandoned
+and perform no process control.
 The daemon evaluates findings on process-sampling ticks and serves the cached
 result over IPC without recomputing it per request. `wok suggestions` prints
 the cached findings. The Kitty tab bar shows only their count; see [Advisory badge](../README.md#advisory-badge). A finding describes
@@ -104,6 +106,27 @@ not carried as tree evidence or exposed by `wok suggestions`. Before serving
 suggestions, suppression keeps the outermost reported tree and drops nested
 `tree` findings and individual `memory` findings covered by a reported tree.
 The `tree` kind is never action-eligible and requests no process control.
+
+The abandonment detector reads parent identity transitions from bounded history
+and the current parent identity from one scan's provenance. It uses the same
+validated forest builder and coverage join as the tree detector.
+Candidates are reportable roots with no active terminal. The defaults require a
+root at least 3 600 seconds old, at least three retained ticks spanning at least
+120 000 milliseconds, and two observed signals. One signal must be a lifecycle
+signal: a resolved parent identity change or the loss of the previous parent
+identity. The other must be sustained low CPU across the retained ticks. Signals
+inferred from one tick, such as root age, detached context or lingering
+descendants, do not count toward the pair. A parent PID 1 with no recorded
+change is rejected as a supervised root, not treated as evidence. The detector
+never consults the idle-memory floor, so a small tree can qualify; it does not
+consult the tree floor either. Evidence carries classified `observed`,
+`inferred` and `contradictory` signals, `member_count`, `subtree_rss_bytes` as a
+plain sum, `age_secs`, `observed_ticks`, `observation_span_ms`,
+`previous_parent_pid` and `parent_changed_at_ms`. No member identities, names,
+paths, argv or environment data are carried. Suppression drops a tree whose root
+or ancestor has an abandonment finding. The `abandonment` kind is advisory only
+and never action-eligible; it reports parentage evidence for review, not proof
+that a tree was abandoned.
 
 Tree evaluation cost was measured on 2026-11-29 on an Apple M1 with
 `cargo run --release -p syswatch-core --example tree_bench`. The harness builds
@@ -160,8 +183,8 @@ evidence; a process whose chain does not fit is not read and stays unknown.
 
 ### Evaluation records and explanations
 Once the observation window is ready, each process tick produces one
-evaluation record per process per detector, with a named outcome. The three
-detectors are idle memory, detached context and tree. The daemon caches at most
+evaluation record per process per detector, with a named outcome. The four
+detectors are idle memory, detached context, tree and abandonment. The daemon caches at most
 three records per process, 3072 at the default process limit, for that tick, and
 keeps no uncapped copy. Records are kept in identity order, so an
 identity beyond the bound explains as not evaluated. The records never cross the socket as raw session evidence: `wok
@@ -195,7 +218,7 @@ applies the signal to whichever process holds the PID when the signal is sent;
 macOS has no `pidfd`, so identity-safe signalling is not atomic. Prohibited:
 SIGKILL, escalation, retry, force, sudo, bulk actions, and advisor-triggered
 actions. The preflight performs no lookup of its own. The close requests carry its
-typed result over the socket; the protocol is at version 3.
+typed result over the socket; the protocol is at version 4.
 
 The daemon runs preflight itself, on its latest cached scan, which supplies the
 processes, provenance, and monitor identity together. A separate read-only
@@ -259,6 +282,6 @@ SIGKILL, retries, escalates, uses sudo, or acts on several processes. Background
 sampling, advisory findings, and any Kitty rendering stay read-only. A requested
 signal is not an exit: the kernel applies it to whichever process holds the PID at
 delivery, and macOS has no `pidfd` to close that gap. `wok close` refuses every
-advisory-only reference (`cpu`, `tree`, `detached`) before connecting, as a
+advisory-only reference (`cpu`, `tree`, `detached`, `abandonment`) before connecting, as a
 courtesy; the core preflight is the guard. A dismissed memory finding can still
 be closed by its full reference; the preview shows its current evidence.
