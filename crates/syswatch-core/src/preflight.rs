@@ -386,25 +386,31 @@ mod tests {
     }
 
     #[test]
-    fn detached_kind_is_denied_before_eligibility() {
-        let detached = FindingId {
-            kind: FindingKind::Detached,
-            ..finding(42, 1)
-        };
-        let result = assess_at(
-            detached,
-            &[process(42, 1)],
-            vec![provenance(42, 1, Some(501), ParentContext::NoParent, None)],
-            OBSERVED_MS,
-        );
-        assert_eq!(result.conclusion, PreflightConclusion::Denied);
-        assert_eq!(result.reasons, vec![PreflightReason::NotActionable]);
+    fn inactionable_kinds_are_denied_before_eligibility() {
+        for kind in [
+            FindingKind::Detached,
+            FindingKind::MemoryTree,
+            FindingKind::Cpu,
+        ] {
+            let candidate = FindingId {
+                kind,
+                ..finding(42, 1)
+            };
+            let result = assess_at(
+                candidate,
+                &[process(42, 1)],
+                vec![provenance(42, 1, Some(501), ParentContext::NoParent, None)],
+                OBSERVED_MS,
+            );
+            assert_eq!(result.conclusion, PreflightConclusion::Denied);
+            assert_eq!(result.reasons, vec![PreflightReason::NotActionable]);
+        }
 
         let zero_start = assess_at(
             FindingId {
                 kind: FindingKind::Detached,
                 start_time_secs: 0,
-                ..detached
+                ..finding(42, 1)
             },
             &[process(42, 0)],
             Vec::new(),
