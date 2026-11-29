@@ -5,8 +5,57 @@
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
+    use crate::exe_family::ResolveCache;
     use crate::snapshot::ProcessSnapshot;
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempTree {
+        root: PathBuf,
+    }
+
+    impl TempTree {
+        fn new() -> Self {
+            let base =
+                fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+            let root = base.join(format!(
+                "wok-history-{}-{}",
+                std::process::id(),
+                NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+
+        fn path(&self, relative: &str) -> PathBuf {
+            self.root.join(relative)
+        }
+
+        fn file(&self, relative: &str) -> PathBuf {
+            let path = self.path(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"exe").unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn observed(
+        identity: (u32, u64),
+        observation: ExecutableObservation,
+    ) -> BTreeMap<(u32, u64), ExecutableObservation> {
+        BTreeMap::from([(identity, observation)])
+    }
 
     fn process(
         pid: u32,
@@ -512,9 +561,126 @@ mod tests {
 
         assert_eq!(run(), run());
     }
+
+    #[test]
+    fn deleted_executable_is_marked_missing() {
+        let tree = TempTree::new();
+        let path = tree.file("workerd/1.2.3/workerd");
+        let identity = (7, 10);
+        let mut history = ProcessHistory::new();
+        history.record_scan(100, &[process(7, 10, "worker", 0.0, 20)]);
+        history.observe_executables(100, &observed(identity, ResolveCache::new().observe(&path)));
+
+        assert!(!history.get(identity).unwrap().executable().unwrap().missing);
+
+        let missing_path = tree.path("workerd/9.9.9/gone");
+        history.record_scan(200, &[process(7, 10, "worker", 0.0, 20)]);
+        history.observe_executables(
+            200,
+            &observed(identity, ResolveCache::new().observe(&missing_path)),
+        );
+
+        let executable = history.get(identity).unwrap().executable().unwrap();
+        assert!(executable.missing);
+        assert_eq!(executable.first_observed_ms, 100);
+    }
+
+    #[test]
+    fn executable_change_under_one_identity_is_marked_replaced() {
+        let tree = TempTree::new();
+        let cache = ResolveCache::new();
+        let first = cache.observe(&tree.file("workerd/1.2.3/workerd"));
+        let second = cache.observe(&tree.file("workerd/2.0.0/workerd"));
+        let identity = (7, 10);
+        let mut history = ProcessHistory::new();
+        history.record_scan(100, &[process(7, 10, "worker", 0.0, 20)]);
+        history.observe_executables(100, &observed(identity, first.clone()));
+        history.record_scan(200, &[process(7, 10, "worker", 0.0, 20)]);
+        history.observe_executables(200, &observed(identity, second.clone()));
+
+        let executable = history.get(identity).unwrap().executable().unwrap();
+        assert_eq!(executable.version, Some(ExeVersion("2.0.0".into())));
+        assert_eq!(executable.changed_at_ms, Some(200));
+        assert_eq!(
+            executable.previous_version,
+            Some(ExeVersion("1.2.3".into()))
+        );
+        assert_eq!(
+            executable.previous_family_key.as_deref(),
+            Some(first.family.family_key().as_str())
+        );
+
+        let install_change = cache.observe(&tree.file("beta/workerd/2.0.0/workerd"));
+        history.record_scan(300, &[process(7, 10, "worker", 0.0, 20)]);
+        history.observe_executables(300, &observed(identity, install_change));
+        let executable = history.get(identity).unwrap().executable().unwrap();
+        assert_eq!(executable.changed_at_ms, Some(300));
+        assert_eq!(
+            executable.previous_family_key.as_deref(),
+            Some(second.family.family_key().as_str())
+        );
+    }
+
+    #[test]
+    fn pid_reuse_starts_a_fresh_executable_record() {
+        let tree = TempTree::new();
+        let path = tree.file("workerd/1.2.3/workerd");
+        let observation = ResolveCache::new().observe(&path);
+        let mut history = ProcessHistory::new();
+        history.record_scan(100, &[process(7, 10, "old", 0.0, 20)]);
+        history.observe_executables(100, &observed((7, 10), observation.clone()));
+        history.record_scan(300, &[process(7, 11, "new", 0.0, 30)]);
+        history.observe_executables(300, &observed((7, 11), observation));
+
+        let old = history.get((7, 10)).unwrap().executable().unwrap();
+        let fresh = history.get((7, 11)).unwrap().executable().unwrap();
+        assert_eq!(old.first_observed_ms, 100);
+        assert_eq!(fresh.first_observed_ms, 300);
+        assert_eq!(fresh.changed_at_ms, None);
+        assert_eq!(fresh.previous_family_key, None);
+        assert_eq!(fresh.previous_version, None);
+        assert_eq!(fresh.family_key, old.family_key);
+    }
+
+    #[test]
+    fn absent_provenance_is_not_reported_missing() {
+        let mut history = ProcessHistory::new();
+        history.record_scan(
+            100,
+            &[
+                process(7, 10, "worker", 0.0, 20),
+                process(8, 11, "other", 0.0, 30),
+            ],
+        );
+        history.observe_executables(100, &BTreeMap::new());
+        assert!(history.get((7, 10)).unwrap().executable().is_none());
+        assert!(history.get((8, 11)).unwrap().executable().is_none());
+
+        let tree = TempTree::new();
+        let path = tree.file("wok/1.0.0/wok");
+        history.observe_executables(200, &observed((7, 10), ResolveCache::new().observe(&path)));
+        assert!(history.get((7, 10)).unwrap().executable().is_some());
+        assert!(history.get((8, 11)).unwrap().executable().is_none());
+    }
+
+    #[test]
+    fn unrecognized_layout_keeps_the_family_without_a_version() {
+        let tree = TempTree::new();
+        let path = tree.file("bin/wok");
+        let mut history = ProcessHistory::new();
+        history.record_scan(100, &[process(7, 10, "wok", 0.0, 20)]);
+        history.observe_executables(100, &observed((7, 10), ResolveCache::new().observe(&path)));
+
+        let executable = history.get((7, 10)).unwrap().executable().unwrap();
+        assert_eq!(executable.version, None);
+        assert!(!executable.missing);
+        assert_eq!(executable.role, ExecutableRole::Unknown);
+        assert!(executable.family_key.contains("wok"));
+    }
 }
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::exe_family::{ExeVersion, ExecutableObservation, ExecutableRole};
 use crate::snapshot::ProcessSnapshot;
 
 /// One process sample from a scan.
@@ -557,6 +723,27 @@ impl Default for HistoryLimits {
     }
 }
 
+/// Latest executable observation for one process identity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecutableRecord {
+    /// Sanitized family identity built from capped basenames only.
+    pub family_key: String,
+    /// Version recognized from the executable's layout, when present.
+    pub version: Option<ExeVersion>,
+    /// Role from the canonical executable's basename.
+    pub role: ExecutableRole,
+    /// Whether the canonical executable path was absent at observation time.
+    pub missing: bool,
+    /// Tick of the first executable observation for this identity.
+    pub first_observed_ms: u64,
+    /// Tick that observed the most recent family key or version change.
+    pub changed_at_ms: Option<u64>,
+    /// Family key from before the most recent change.
+    pub previous_family_key: Option<String>,
+    /// Version from before the most recent change.
+    pub previous_version: Option<ExeVersion>,
+}
+
 /// Observations and metadata for one process identity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessRecord {
@@ -574,6 +761,7 @@ pub struct ProcessRecord {
     pub parent_changed_at_ms: Option<u64>,
     pub(crate) previous_parent_identity: Option<(u32, u64)>,
     pub(crate) previous_parent_disappeared: bool,
+    executable: Option<ExecutableRecord>,
     /// Earliest scan timestamp for this identity.
     pub first_seen_ms: u64,
     /// Latest scan timestamp for this identity.
@@ -592,6 +780,11 @@ impl ProcessRecord {
     /// Returns the parent PID from before the latest change and the tick that observed it.
     pub fn parent_transition(&self) -> (Option<u32>, Option<u64>) {
         (self.previous_parent_pid, self.parent_changed_at_ms)
+    }
+
+    /// Returns the latest executable observation, when one was available.
+    pub fn executable(&self) -> Option<&ExecutableRecord> {
+        self.executable.as_ref()
     }
 
     /// Returns observations in scan ingestion order.
@@ -685,6 +878,7 @@ impl ProcessHistory {
                         parent_changed_at_ms: None,
                         previous_parent_identity: None,
                         previous_parent_disappeared: false,
+                        executable: None,
                         first_seen_ms: timestamp_ms,
                         last_seen_ms: timestamp_ms,
                         disappeared_at_ms: None,
@@ -770,6 +964,47 @@ impl ProcessHistory {
             eviction_order.sort_unstable();
             for (_, _, identity) in eviction_order.into_iter().take(excess) {
                 self.records.remove(&identity);
+            }
+        }
+    }
+
+    /// Records executable observations for identities already in history.
+    /// Identities absent from `observations` keep their existing record.
+    pub fn observe_executables(
+        &mut self,
+        timestamp_ms: u64,
+        observations: &BTreeMap<(u32, u64), ExecutableObservation>,
+    ) {
+        for (identity, observation) in observations {
+            let Some(record) = self.records.get_mut(identity) else {
+                continue;
+            };
+            let family_key = observation.family.family_key();
+            let version = observation.family.version.clone();
+            match &mut record.executable {
+                None => {
+                    record.executable = Some(ExecutableRecord {
+                        family_key,
+                        version,
+                        role: observation.family.role,
+                        missing: observation.missing,
+                        first_observed_ms: timestamp_ms,
+                        changed_at_ms: None,
+                        previous_family_key: None,
+                        previous_version: None,
+                    });
+                }
+                Some(previous) => {
+                    if previous.family_key != family_key || previous.version != version {
+                        previous.previous_family_key =
+                            Some(std::mem::replace(&mut previous.family_key, family_key));
+                        previous.previous_version =
+                            std::mem::replace(&mut previous.version, version);
+                        previous.changed_at_ms = Some(timestamp_ms);
+                    }
+                    previous.role = observation.family.role;
+                    previous.missing = observation.missing;
+                }
             }
         }
     }
