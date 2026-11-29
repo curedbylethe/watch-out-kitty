@@ -5,8 +5,9 @@
 //! zero start times are never linked: a subtree truncates at such a boundary
 //! instead of inventing a member. The forest also truncates at interactive,
 //! privileged and monitor children. Ancestry walking reuses the 32-link cap
-//! from [`crate::eligibility::MAX_ANCESTRY_DEPTH`]; subtree traversal uses an
-//! explicit stack and a visited set.
+//! from [`crate::eligibility::MAX_ANCESTRY_DEPTH`]; root subtrees are disjoint,
+//! so each node belongs to at most one root's subtree. Subtree traversal uses
+//! an explicit stack and a visited set.
 //!
 //! Memory from a traversal is a plain sum over member processes. It is never
 //! de-duplicated and is not reclaimable memory.
@@ -308,9 +309,51 @@ pub fn select_roots(
     session: &BTreeMap<(u32, u64), SessionEvidence>,
     monitor: Option<(u32, u64)>,
 ) -> Vec<(u32, u64)> {
-    scan.iter()
+    let candidates: BTreeSet<_> = scan
+        .iter()
         .filter(|(identity, row)| is_root(scan, session, monitor, **identity, row))
         .map(|(identity, _)| *identity)
+        .collect();
+    // One memoized parent walk, not one per candidate: dropping inner candidates keeps root subtrees disjoint in linear work.
+    let mut inherited: BTreeMap<(u32, u64), bool> = BTreeMap::new();
+    for &identity in &candidates {
+        if inherited.contains_key(&identity) {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut visiting = BTreeSet::new();
+        let mut current = identity;
+        let mut found = false;
+        loop {
+            if let Some(&known) = inherited.get(&current) {
+                found = known;
+                break;
+            }
+            if !visiting.insert(current) {
+                break;
+            }
+            let Some(row) = scan.get(&current) else {
+                break;
+            };
+            let Some(parent_row) = validated_parent(scan, row) else {
+                break;
+            };
+            let parent = parent_row.identity();
+            path.push(current);
+            if candidates.contains(&parent) {
+                found = true;
+                break;
+            }
+            current = parent;
+        }
+        for node in path {
+            inherited.insert(node, found);
+        }
+        inherited.insert(identity, found);
+    }
+    candidates
+        .into_iter()
+        .filter(|identity| !inherited[identity])
         .collect()
 }
 
@@ -966,6 +1009,45 @@ mod tests {
             .expect("root in forest");
         assert_eq!(members.member_count, 1000);
         assert_eq!(members.identities.len(), 1000);
+    }
+
+    #[test]
+    fn alternating_wrapper_chain_keeps_one_root_and_disjoint_subtree() {
+        let mut rows = Vec::with_capacity(1000);
+        for index in 0..1000_u32 {
+            let pid = index + 1;
+            let start = 1000 + u64::from(index);
+            let parent = if index == 0 {
+                ParentContext::NoParent
+            } else {
+                ParentContext::Resolved {
+                    pid: pid - 1,
+                    start_time_secs: start - 1,
+                }
+            };
+            if index % 2 == 0 {
+                rows.push(user(pid, start, parent));
+            } else {
+                rows.push(provenance(pid, start, Some(501), parent, "zsh"));
+            }
+        }
+        let scan = scan(rows);
+        let session = sessions(
+            (1..=1000_u32)
+                .map(|pid| evidence(pid, 999 + u64::from(pid), Some(0)))
+                .collect(),
+        );
+        let forest = build_forest(&scan, &session, None);
+        let roots = select_roots(&scan, &session, None);
+        assert_eq!(roots, vec![(1, 1000)]);
+
+        let members = traverse(&forest, roots[0], &BTreeMap::new(), &BTreeSet::new())
+            .expect("root in forest");
+        assert_eq!(members.member_count, 1000);
+        assert_eq!(
+            members.identities.iter().copied().collect::<BTreeSet<_>>(),
+            scan.keys().copied().collect::<BTreeSet<_>>()
+        );
     }
 
     mod suppress_overlaps_tests {
