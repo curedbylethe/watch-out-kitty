@@ -586,6 +586,32 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_executable_does_not_replace_history() {
+        let identity = (7, 10);
+        let mut history = ProcessHistory::new();
+        history.record_scan(100, &[process(7, 10, "worker", 0.0, 20)]);
+        history.observe_executables(
+            100,
+            &observed(
+                identity,
+                ResolveCache::new().observe(std::path::Path::new("/opt/workerd/1.2.3/workerd")),
+            ),
+        );
+        let before = history.get(identity).unwrap().executable().unwrap().clone();
+        history.observe_executables(
+            200,
+            &observed(
+                identity,
+                ResolveCache::new().observe(std::path::Path::new("/")),
+            ),
+        );
+        let after = history.get(identity).unwrap().executable().unwrap();
+        assert_eq!(after.family_key, before.family_key);
+        assert_eq!(after.changed_at_ms, None);
+        assert_eq!(after.missing, before.missing);
+    }
+
+    #[test]
     fn executable_change_under_one_identity_is_marked_replaced() {
         let tree = TempTree::new();
         let cache = ResolveCache::new();
@@ -976,6 +1002,11 @@ impl ProcessHistory {
         observations: &BTreeMap<(u32, u64), ExecutableObservation>,
     ) {
         for (identity, observation) in observations {
+            if observation.family.link_state == crate::exe_family::LinkState::Unresolved
+                || observation.family.program_key.is_empty()
+            {
+                continue;
+            }
             let Some(record) = self.records.get_mut(identity) else {
                 continue;
             };
