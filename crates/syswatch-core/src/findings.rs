@@ -90,36 +90,6 @@ pub struct AbandonmentEvidence {
     pub parent_changed_at_ms: Option<u64>,
 }
 
-impl AbandonmentEvidence {
-    /// Assembles one evidence block from classified signals and aggregates.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        observed: Vec<AbandonmentSignal>,
-        inferred: Vec<AbandonmentSignal>,
-        contradictory: Vec<AbandonmentSignal>,
-        member_count: usize,
-        subtree_rss_bytes: u64,
-        age_secs: u64,
-        observed_ticks: u32,
-        observation_span_ms: u64,
-        previous_parent_pid: Option<u32>,
-        parent_changed_at_ms: Option<u64>,
-    ) -> Self {
-        Self {
-            observed,
-            inferred,
-            contradictory,
-            member_count,
-            subtree_rss_bytes,
-            age_secs,
-            observed_ticks,
-            observation_span_ms,
-            previous_parent_pid,
-            parent_changed_at_ms,
-        }
-    }
-}
-
 /// Evidence of a sustained detached context.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DetachmentEvidence {
@@ -600,21 +570,21 @@ mod tests {
 
     #[test]
     fn abandonment_evidence_omits_names_and_paths() {
-        let evidence = AbandonmentEvidence::new(
-            vec![
+        let evidence = AbandonmentEvidence {
+            observed: vec![
                 AbandonmentSignal::ParentIdentityChanged,
                 AbandonmentSignal::ProlongedLowActivity,
             ],
-            vec![AbandonmentSignal::LingeringDescendants],
-            vec![AbandonmentSignal::AncestryUnresolved],
-            3,
-            4_096,
-            7_200,
-            6,
-            150_000,
-            Some(10),
-            Some(1_699_999_900_000),
-        );
+            inferred: vec![AbandonmentSignal::LingeringDescendants],
+            contradictory: vec![AbandonmentSignal::AncestryUnresolved],
+            member_count: 3,
+            subtree_rss_bytes: 4_096,
+            age_secs: 7_200,
+            observed_ticks: 6,
+            observation_span_ms: 150_000,
+            previous_parent_pid: Some(10),
+            parent_changed_at_ms: Some(1_699_999_900_000),
+        };
         let serialized = serde_json::to_string(&evidence).unwrap();
 
         for forbidden in ["claude", "svc-agent", "/usr/bin/", "--flag"] {

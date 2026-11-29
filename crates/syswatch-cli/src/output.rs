@@ -1059,26 +1059,26 @@ mod tests {
             memory: None,
             detachment: None,
             tree: None,
-            abandonment: Some(AbandonmentEvidence::new(
-                vec![
+            abandonment: Some(AbandonmentEvidence {
+                observed: vec![
                     AbandonmentSignal::ParentIdentityChanged,
                     AbandonmentSignal::ParentIdentityDisappeared,
                     AbandonmentSignal::ProlongedLowActivity,
                 ],
-                vec![
+                inferred: vec![
                     AbandonmentSignal::RootOlderThanHistory,
                     AbandonmentSignal::DetachedContext,
                     AbandonmentSignal::LingeringDescendants,
                 ],
-                vec![AbandonmentSignal::AncestryUnresolved],
-                3,
-                90 * 1024 * 1024,
-                3600,
-                6,
-                180_000,
-                Some(7),
-                Some(1_700_000_000_100),
-            )),
+                contradictory: vec![AbandonmentSignal::AncestryUnresolved],
+                member_count: 3,
+                subtree_rss_bytes: 90 * 1024 * 1024,
+                age_secs: 3600,
+                observed_ticks: 6,
+                observation_span_ms: 180_000,
+                previous_parent_pid: Some(7),
+                parent_changed_at_ms: Some(1_700_000_000_100),
+            }),
         };
         let rendered = render_inspect(
             &suggestions(vec![found]),

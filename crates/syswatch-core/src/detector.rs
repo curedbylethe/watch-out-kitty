@@ -760,13 +760,7 @@ impl Detector for IdleAbandonmentDetector {
                 continue;
             }
 
-            let Some(row) = view.provenance.get(&identity) else {
-                records.push(reject(
-                    RejectionReason::NotReportable(vec![ReportReason::ProvenanceUnavailable]),
-                    Some(newest_ms),
-                ));
-                continue;
-            };
+            let row = &view.provenance[&identity];
             let current_parent = match row.parent {
                 ParentContext::Resolved {
                     pid,
@@ -885,18 +879,18 @@ impl Detector for IdleAbandonmentDetector {
                 .last()
                 .map_or(0, |tick| tick.summed_rss_bytes);
             let mut evidence = FindingEvidence::from_record(record);
-            evidence.abandonment = Some(AbandonmentEvidence::new(
+            evidence.abandonment = Some(AbandonmentEvidence {
                 observed,
                 inferred,
                 contradictory,
-                members.member_count as usize,
+                member_count: members.member_count as usize,
                 subtree_rss_bytes,
                 age_secs,
-                coverage.ticks.len() as u32,
-                coverage.span_ms,
+                observed_ticks: coverage.ticks.len() as u32,
+                observation_span_ms: coverage.span_ms,
                 previous_parent_pid,
                 parent_changed_at_ms,
-            ));
+            });
             let signals = evidence
                 .abandonment
                 .as_ref()
