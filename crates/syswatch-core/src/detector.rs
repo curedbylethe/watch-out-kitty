@@ -1032,10 +1032,33 @@ impl Detector for ExecutableGenerationDetector {
     ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
         let identities: BTreeSet<_> = view.provenance.keys().copied().collect();
         let mut groups: BTreeMap<(String, Option<u32>), GenerationGroup> = BTreeMap::new();
+        let mut assessments = BTreeMap::new();
         for &identity in &identities {
             let Some(record) = view.history.get(identity) else {
                 continue;
             };
+            let newest = record
+                .observations()
+                .iter()
+                .filter(|observation| observation.timestamp_ms <= view.now_ms)
+                .map(|observation| observation.timestamp_ms)
+                .max();
+            if record.disappeared_at_ms.is_some()
+                || record.start_time_secs == 0
+                || view.now_ms.saturating_sub(record.last_seen_ms)
+                    > config.max_generation_staleness_ms
+                || newest.is_none_or(|at| {
+                    view.now_ms.saturating_sub(at) > config.max_generation_staleness_ms
+                })
+            {
+                continue;
+            }
+            let report = advisory::assess(identity, view.provenance, view.session, view.monitor);
+            let reportable = report.state == ReportState::Reportable;
+            assessments.insert(identity, report);
+            if !reportable {
+                continue;
+            }
             let Some(executable) = record.executable() else {
                 continue;
             };
@@ -1126,7 +1149,9 @@ impl Detector for ExecutableGenerationDetector {
                 ));
                 continue;
             };
-            let report = advisory::assess(identity, view.provenance, view.session, view.monitor);
+            let report = assessments
+                .remove(&identity)
+                .expect("fresh identity assessed");
             if report.state != ReportState::Reportable {
                 records.push(reject(
                     RejectionReason::NotReportable(report.reasons),
@@ -4254,6 +4279,15 @@ mod tests {
                     EvaluationOutcome::Rejected(reason) => Some(reason),
                     EvaluationOutcome::Reported { .. } => None,
                 })
+        }
+
+        #[test]
+        fn unverifiable_newer_identity_cannot_trigger_generation() {
+            let members = [OLDER, (NEWER.0, 0)];
+            let h = history(&members, &idle_ticks(families()));
+            let rows = scan(members.iter().copied().map(row).collect());
+            let (findings, _) = evaluate(&h, &rows, &session(&members), NOW_MS);
+            assert!(findings.is_empty());
         }
 
         #[test]
