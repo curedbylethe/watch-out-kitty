@@ -88,13 +88,13 @@ validated provenance. An edge needs a parent identity with the same start time
 in that scan; an unvalidated or missing parent truncates the subtree. Only
 user-owned roots with an absent or unknown controlling terminal are candidates.
 A root is reported when at least three members, including the root, hold at
-least 134 217 728 bytes (128 MiB) of summed resident memory, aligned tree ticks
-span
-at least 120 seconds, at least six ticks have a finite summed CPU sample, and
-summed CPU stays at or below 1.0% on every tick. The newest tick must be no more
-than 30 seconds old. Coverage joins each member's retained observations on scan
+least 134 217 728 bytes (128 MiB) of summed resident memory, the aligned tree
+ticks that carry a finite summed CPU sample span at least 120 seconds, at least
+six ticks have such a sample, and summed CPU stays at or below 1.0% on every
+tick. The newest tick with a finite summed CPU sample must be no more than 30
+seconds old. Coverage joins each member's retained observations on scan
 timestamps, from the newest member's first scan to the earliest member exit; the
-first CPU sample is cold, so one tick can lack CPU. Summed resident memory is a
+first CPU sample is cold, so one tick can lack CPU and does not extend the span. Summed resident memory is a
 plain sum over members, is not de-duplicated, and is not reclaimable memory.
 Several processes below the 256 MiB individual floor can clear the tree floor
 together. Tree evidence is aggregate: `sample_count`, `span_ms`, CPU maximum,
@@ -107,12 +107,12 @@ The `tree` kind is never action-eligible and requests no process control.
 
 Tree evaluation cost was measured on 2026-11-29 on an Apple M1 with
 `cargo run --release -p syswatch-core --example tree_bench`. The harness builds
-1 024 identities in one nested tree, records 25 scans at the default 5-second
+1 024 identities in one nested tree, records 26 scans at the default 5-second
 interval, warms up once, then times 1 000 `IdleProcessTreeDetector::evaluate`
 calls over the same view. It printed:
 
 ```
-scans=25 nodes=1024 findings_per_eval=1 evaluations=1000 total_us=1424761 per_eval_us=1424
+scans=26 nodes=1024 findings_per_eval=1 evaluations=1000 total_us=1256129 per_eval_us=1256
 ```
 
 Timing varies between runs; this is one measured run, not a bound. The figures
