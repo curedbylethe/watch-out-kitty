@@ -102,10 +102,12 @@ time is unverifiable and is never reported.
 
 Attachment evidence yields one of four verdicts. `Interactive` means a
 controlling terminal was observed on the process or a validated ancestor.
-`NonInteractiveWrapper` means a shell label was validated in the ancestry
-without a controlling terminal, with complete evidence: every terminal read is
-absent and the chain reaches the root. `Detached` means a controlling terminal
-was positively absent across a validated chain that reaches the root.
+`NonInteractiveWrapper` means a shell label (`zsh`, `bash`, `fish`, `sh` or
+`dash`) was validated in the ancestry without a controlling terminal,
+with complete evidence: every terminal read is absent and the chain reaches the
+root. A terminal emulator or multiplexer label such as `tmux` is not a shell.
+`Detached` means a controlling terminal was positively absent across a
+validated chain that reaches the root.
 `Unknown(gap)` names the evidence that prevents a stronger verdict. A parent
 relationship is trusted only when the parent's start time comes from the same
 scan. On macOS the collector reads process group, controlling terminal device
