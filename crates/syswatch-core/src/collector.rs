@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     path::{Path, PathBuf},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -7,6 +7,7 @@ use std::{
 
 use sysinfo::{MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+use crate::eligibility::walk_ancestry;
 use crate::history::HistoryLimits;
 use crate::provenance::{ParentContext, ProcessProvenance};
 use crate::session::{SessionEvidence, collect_session_evidence};
@@ -126,10 +127,9 @@ impl Collector {
             .unzip();
         self.cached_processes = processes;
         self.provenance = build_provenance(provenance_rows);
-        self.session_evidence = collect_session_evidence(
-            self.cached_processes.iter().map(ProcessSnapshot::identity),
-            HistoryLimits::default().max_processes,
-        );
+        let limit = HistoryLimits::default().max_processes;
+        self.session_evidence =
+            collect_session_evidence(session_identities(&self.provenance, limit), limit);
         self.last_processes_updated_ms = Some(timestamp_ms());
         &self.cached_processes
     }
@@ -226,6 +226,32 @@ fn build_provenance(rows: Vec<RawProvenance>) -> BTreeMap<(u32, u64), ProcessPro
             (process.identity(), process)
         })
         .collect()
+}
+
+/// Chooses at most `limit` identities for session reads so that every chosen
+/// identity's validated ancestors are chosen too. A process whose chain does
+/// not fit is skipped whole, since partial ancestry can never prove detachment.
+fn session_identities(
+    provenance: &BTreeMap<(u32, u64), ProcessProvenance>,
+    limit: usize,
+) -> BTreeSet<(u32, u64)> {
+    let mut selected = BTreeSet::new();
+    for identity in provenance.keys() {
+        if selected.contains(identity) {
+            continue;
+        }
+        let chain: Vec<_> = walk_ancestry(*identity, provenance)
+            .map(|walk| walk.ancestors)
+            .unwrap_or_default()
+            .into_iter()
+            .chain([*identity])
+            .filter(|member| !selected.contains(member))
+            .collect();
+        if selected.len() + chain.len() <= limit {
+            selected.extend(chain);
+        }
+    }
+    selected
 }
 
 fn cpu_refresh_due(last: Option<Instant>, now: Instant) -> bool {
@@ -397,6 +423,30 @@ mod tests {
         assert_eq!(provenance[&(11, 101)].program.as_deref(), Some("worker"));
         assert!(!debug.contains("--token"));
         assert!(!debug.contains("hunter2"));
+    }
+
+    #[test]
+    fn session_identities_keep_complete_ancestry_above_the_cap() {
+        // Root 1 holds a high-PID helper 9000, whose children 2..=6 sort
+        // before it. A plain prefix of 4 identities would omit 9000.
+        let mut rows = vec![
+            raw_provenance(1, 1, None, &["launchd"]),
+            raw_provenance(9000, 1, Some(1), &["zsh"]),
+        ];
+        rows.extend((2..=6).map(|pid| raw_provenance(pid, 1, Some(9000), &["worker"])));
+        let provenance = super::build_provenance(rows);
+        let selected = super::session_identities(&provenance, 4);
+        assert_eq!(selected.len(), 4);
+        assert!(selected.contains(&(9000, 1)));
+        for identity in &selected {
+            let walk = crate::eligibility::walk_ancestry(*identity, &provenance).unwrap();
+            assert!(
+                walk.ancestors
+                    .iter()
+                    .all(|ancestor| selected.contains(ancestor)),
+                "{identity:?}"
+            );
+        }
     }
 
     #[test]

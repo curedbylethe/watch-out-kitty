@@ -117,6 +117,9 @@ platform exposes no session id. On Linux it reads the same fields from
 `/proc/<pid>/stat`. A denied or malformed read reports unknown terminal
 metadata, not absence. A background PTY has a controlling terminal exactly like
 one a person watches, so this evidence alone cannot tell them apart.
+Session reads stop at 1,024 processes per scan. The collector picks processes
+with their whole validated ancestry, so a chosen process never lacks its root's
+evidence; a process whose chain does not fit is not read and stays unknown.
 
 ### Evaluation records and explanations
 Once the observation window is ready, each process tick produces one
