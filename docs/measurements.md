@@ -65,8 +65,9 @@ floor, or at least 3 validated ancestry links that reach the root without a
 controlling terminal. Confidence is `High` only for the ancestry-chain
 corroborator and `Medium` otherwise, subject to the missing-evidence cap in
 [Advisory eligibility](#advisory-eligibility).
-History retains CPU and memory, not per-scan attachment evidence, so the
-current scan's detached verdict stands for the whole run.
+History marks each scan whose verdict was `NonInteractiveWrapper`, within the
+existing per-process observation cap. An interactive, unknown, plain detached or
+missing scan ends the run, and corroborators count only inside the run.
 Warm-up and invalid CPU samples do not count; genuine zero readings can still
 be cold, so this evidence does not prove idleness. A process whose start time
 is unknown (zero) is not assessed as a candidate, because `(pid, start_time_secs)`

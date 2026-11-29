@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use syswatch_core::advisory::{self, AttachmentVerdict};
 use syswatch_core::provenance::ProcessProvenance;
 use syswatch_core::session::SessionEvidence;
 use syswatch_core::{
@@ -73,6 +74,23 @@ impl Sampler for LiveSampler {
         let provenance = self.collector.provenance().clone();
         let session_evidence = self.collector.session_evidence().clone();
         let monitor = monitor_identity(&provenance);
+        // Every tick, so a detached run accumulates during warm-up too.
+        let assessments: BTreeMap<_, _> = processes
+            .iter()
+            .map(|process| {
+                let identity = process.identity();
+                (
+                    identity,
+                    advisory::assess(identity, &provenance, &session_evidence, monitor),
+                )
+            })
+            .collect();
+        for (identity, assessment) in &assessments {
+            if assessment.attachment.verdict == AttachmentVerdict::NonInteractiveWrapper {
+                self.history
+                    .mark_non_interactive_wrapper(*identity, observed_at_ms);
+            }
+        }
         let mut evaluations = Vec::new();
         let mut suggestions = None;
         let mut report = BTreeMap::new();
@@ -102,21 +120,7 @@ impl Sampler for LiveSampler {
                 processes_updated_at_ms: observed_at_ms,
                 findings,
             });
-            report = processes
-                .iter()
-                .map(|process| {
-                    let identity = process.identity();
-                    (
-                        identity,
-                        syswatch_core::advisory::assess(
-                            identity,
-                            &provenance,
-                            &session_evidence,
-                            monitor,
-                        ),
-                    )
-                })
-                .collect();
+            report = assessments;
         }
         ProcessScan {
             processes,
