@@ -68,11 +68,11 @@ fn suggestions_version_mismatch_is_reported() {
     let daemon = Daemon::start(&dir);
     let response = request(
         daemon.socket(),
-        "{\"version\":1,\"command\":\"suggestions\"}\n",
+        "{\"version\":2,\"command\":\"suggestions\"}\n",
     )
     .unwrap();
     assert!(response.contains("\"code\":\"unsupported_version\""));
-    assert!(response.contains("unsupported protocol version 1; this server speaks 2"));
+    assert!(response.contains("unsupported protocol version 2; this server speaks 3"));
 }
 
 #[test]
@@ -144,19 +144,19 @@ fn dismiss_without_a_finding_is_malformed() {
 }
 
 #[test]
-fn version_one_request_is_rejected_with_both_version_numbers() {
+fn version_two_request_is_rejected_with_both_version_numbers() {
     let dir = TempDir::new();
     let daemon = Daemon::start(&dir);
     let response = request(
         daemon.socket(),
-        "{\"version\":1,\"command\":\"explain\",\"pid\":42}\n",
+        "{\"version\":2,\"command\":\"explain\",\"pid\":42}\n",
     )
     .unwrap();
     assert!(
         response.contains("\"code\":\"unsupported_version\""),
         "{response}"
     );
-    assert!(response.contains(&format!("version 1; this server speaks {PROTOCOL_VERSION}")));
+    assert!(response.contains(&format!("version 2; this server speaks {PROTOCOL_VERSION}")));
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn suggestions_partial_line_disconnect_is_ignored() {
     let daemon = Daemon::start(&dir);
     let mut stream = UnixStream::connect(daemon.socket()).unwrap();
     stream
-        .write_all(b"{\"version\":2,\"command\":\"suggestions\"")
+        .write_all(b"{\"version\":3,\"command\":\"suggestions\"")
         .unwrap();
     drop(stream);
     assert!(
@@ -226,7 +226,7 @@ fn partial_line_client_is_disconnected_within_the_timeout() {
     let mut stream = UnixStream::connect(daemon.socket()).unwrap();
     stream.set_read_timeout(Some(CLIENT_TIMEOUT)).unwrap();
     stream.set_write_timeout(Some(CLIENT_TIMEOUT)).unwrap();
-    stream.write_all(b"{\"version\":2,").unwrap();
+    stream.write_all(b"{\"version\":3,").unwrap();
     let mut response = Vec::new();
     assert_eq!(std::io::Read::read(&mut stream, &mut response).unwrap(), 0);
     assert!(

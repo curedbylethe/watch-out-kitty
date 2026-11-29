@@ -15,7 +15,7 @@ ABSENT = object()  # distinguishes an absent field from an explicit null
 def status_body(update=ABSENT, **overrides):
     body = {
         "kind": "status",
-        "version": 2,
+        "version": 3,
         "aggregate": {
             "timestamp_ms": 1_000,
             "cpu_usage_percent": 12.5,
@@ -34,7 +34,7 @@ def status_body(update=ABSENT, **overrides):
 def suggestions_body(findings=(), **overrides):
     body = {
         "kind": "suggestions",
-        "version": 2,
+        "version": 3,
         "evaluated_at_ms": 1_000,
         "processes_updated_at_ms": 950,
         "findings": list(findings),
@@ -119,24 +119,24 @@ class StatusDecodingTests(unittest.TestCase):
         self.assertEqual(run(raw).state, "malformed_response")
 
     def test_unavailable_error_is_warming_up_with_message(self):
-        result = run({"kind": "error", "version": 2, "code": "unavailable", "message": "no snapshot yet"})
+        result = run({"kind": "error", "version": 3, "code": "unavailable", "message": "no snapshot yet"})
         self.assertEqual(result.state, "warming_up")
         self.assertEqual(result.message, "no snapshot yet")
 
     def test_unsupported_version_error_is_protocol_mismatch(self):
-        result = run({"kind": "error", "version": 2, "code": "unsupported_version", "message": "v"})
+        result = run({"kind": "error", "version": 3, "code": "unsupported_version", "message": "v"})
         self.assertEqual(result.state, "protocol_mismatch")
 
     def test_unsupported_command_error_is_daemon_error_with_code(self):
-        result = run({"kind": "error", "version": 2, "code": "unsupported_command", "message": "m"})
+        result = run({"kind": "error", "version": 3, "code": "unsupported_command", "message": "m"})
         self.assertEqual(result.state, "daemon_error")
         self.assertEqual(result.error_code, "unsupported_command")
 
     def test_processes_kind_in_status_reply_is_malformed(self):
         self.assertEqual(run(status_body(kind="processes")).state, "malformed_response")
 
-    def test_version_three_is_protocol_mismatch(self):
-        self.assertEqual(run(status_body(version=3)).state, "protocol_mismatch")
+    def test_version_two_is_protocol_mismatch(self):
+        self.assertEqual(run(status_body(version=2)).state, "protocol_mismatch")
 
     def test_json_array_is_malformed(self):
         self.assertEqual(run(b"[1, 2]").state, "malformed_response")

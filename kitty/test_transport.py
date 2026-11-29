@@ -67,7 +67,7 @@ class ReadStatusOverSocketTests(unittest.TestCase):
     def test_stale_status_is_decoded_end_to_end_over_socket(self):
         reply = {
             "kind": "status",
-            "version": 2,
+            "version": 3,
             "aggregate": {
                 "timestamp_ms": 1_000,
                 "cpu_usage_percent": 1.5,
@@ -79,7 +79,7 @@ class ReadStatusOverSocketTests(unittest.TestCase):
         }
         with fake_daemon(json.dumps(reply).encode() + b"\n") as (path, received):
             result = read_status(path, timeout_ms=200, now_ms=2_000, max_age_ms=500)
-        self.assertEqual(received, [b'{"version":2,"command":"status"}\n'])
+        self.assertEqual(received, [b'{"version":3,"command":"status"}\n'])
         self.assertEqual(result.state, "stale")
         self.assertEqual(result.age_ms, 1_000)
         self.assertEqual(result.value.cpu_usage_percent, 1.5)
@@ -89,12 +89,12 @@ class RequestLineTests(unittest.TestCase):
     def test_status_request_is_exact(self):
         with fake_daemon(b'{"ok":1}\n') as (path, received):
             request_line(path, "status")
-        self.assertEqual(received, [b'{"version":2,"command":"status"}\n'])
+        self.assertEqual(received, [b'{"version":3,"command":"status"}\n'])
 
     def test_suggestions_request_is_exact(self):
         with fake_daemon(b'{"ok":1}\n') as (path, received):
             request_line(path, "suggestions")
-        self.assertEqual(received, [b'{"version":2,"command":"suggestions"}\n'])
+        self.assertEqual(received, [b'{"version":3,"command":"suggestions"}\n'])
 
     def test_reply_is_returned_without_terminator(self):
         with fake_daemon(b'{"a":1}\n') as (path, _):
