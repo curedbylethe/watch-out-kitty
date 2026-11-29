@@ -25,8 +25,8 @@ stop the check entirely.
 `crates/syswatch-core/src/tree.rs` builds one validated parent/child forest from
 one scan's provenance. An edge needs a parent identity from the same scan; an
 unvalidated or missing parent truncates the subtree. The detector in
-`detector.rs` selects user-owned roots without a controlling terminal, traverses
-each root once with a shared visited set, and derives coverage by joining member
+`detector.rs` selects user-owned roots without a controlling terminal; root
+subtrees are disjoint, so each node belongs to at most one root's subtree. It derives coverage by joining member
 observations on scan timestamps from bounded history. Evidence carries aggregate
 member and root-child counts, summed resident bytes and summed CPU; summed
 resident bytes are a plain sum, not reclaimable memory. Before the daemon serves
@@ -60,7 +60,7 @@ for thresholds and evidence fields.
 | `crates/syswatch-core/src/preflight.rs` | Dry-run process-action assessment and preview |
 | `crates/syswatch-core/src/action.rs` | Typed action service; requests one SIGTERM after a fresh allowed preflight |
 | `crates/syswatch-core/src/alerts.rs` | Alert eligibility policy with a fixed cooldown |
-| `crates/syswatch-core/src/protocol.rs` | Protocol version 2: monitoring, dismiss and explain are read-only or non-action requests; close requests are the only action requests |
+| `crates/syswatch-core/src/protocol.rs` | Protocol version 3: monitoring, dismiss and explain are read-only or non-action requests; close requests are the only action requests |
 | `crates/syswatch-core/src/update.rs` | Release tag comparison and the one-key dismissal state file |
 | `crates/syswatch-core/examples/snapshot.rs` | One-time snapshot example |
 | `crates/syswatch-core/examples/tree_bench.rs` | Synthetic tree evaluation timing harness |
