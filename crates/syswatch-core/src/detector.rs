@@ -331,7 +331,7 @@ impl Detector for IdleProcessTreeDetector {
         let roots: BTreeSet<_> = tree::select_roots(view.provenance, view.session, view.monitor)
             .into_iter()
             .collect();
-        let forest = tree::build_forest(view.provenance);
+        let forest = tree::build_forest(view.provenance, view.session, view.monitor);
 
         // Latest member memory and CPU validity, both at or before now_ms.
         let mut rss_bytes = BTreeMap::new();
