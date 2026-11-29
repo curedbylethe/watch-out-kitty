@@ -440,7 +440,7 @@ fn explanation_is_served_for_an_unobserved_pid_without_finding_data() {
         reply.contains("\"resolution\":{\"kind\":\"not_observed\"}"),
         "{reply}"
     );
-    assert!(reply.contains("\"evaluations\":[]"), "{reply}");
+    assert!(reply.contains("\"evaluations\":null"), "{reply}");
     assert!(reply.contains("\"report\":null"), "{reply}");
     assert!(reply.contains("\"dispositions\":[]"), "{reply}");
     assert!(!reply.contains("\"detachment\""), "{reply}");

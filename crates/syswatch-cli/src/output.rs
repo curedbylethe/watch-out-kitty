@@ -282,12 +282,17 @@ pub fn render_explain(response: &Response, now_ms: u64) -> Result<String, String
         None => "report: unavailable; no assessment for this query".to_owned(),
     };
     let mut lines = vec![identity, resolution, report];
-    for evaluation in &explanation.evaluations {
-        lines.push(format!(
-            "detector: {} -> {}",
-            evaluation.kind,
-            outcome_text(&evaluation.outcome)
-        ));
+    match &explanation.evaluations {
+        Some(evaluations) => {
+            for evaluation in evaluations {
+                lines.push(format!(
+                    "detector: {} -> {}",
+                    evaluation.kind,
+                    outcome_text(&evaluation.outcome)
+                ));
+            }
+        }
+        None => lines.push("detectors: not evaluated in this tick".to_owned()),
     }
     if explanation.dispositions.is_empty() {
         lines.push("disposition: not reported".to_owned());
@@ -995,7 +1000,7 @@ mod tests {
         query: ExplanationQuery,
         resolution: Resolution,
         report: Option<ReportVerdict>,
-        evaluations: Vec<DetectorEvaluation>,
+        evaluations: Option<Vec<DetectorEvaluation>>,
         dispositions: Vec<Disposition>,
     ) -> Response {
         Response::Explain {
@@ -1019,7 +1024,7 @@ mod tests {
             },
             Resolution::NotObserved,
             None,
-            Vec::new(),
+            None,
             Vec::new(),
         );
         assert_eq!(
@@ -1028,6 +1033,7 @@ mod tests {
                 "Explanation: pid 99 (no start supplied)\n",
                 "resolution: not observed\n",
                 "report: unavailable; no assessment for this query\n",
+                "detectors: not evaluated in this tick\n",
                 "disposition: not reported\n",
                 "Review suggestion only, not proof of abandonment or permission to terminate."
             )
@@ -1052,7 +1058,7 @@ mod tests {
                     ReportReason::AncestryIncomplete,
                 ],
             }),
-            vec![
+            Some(vec![
                 DetectorEvaluation {
                     kind: FindingKind::Cpu,
                     outcome: EvaluationOutcome::Rejected(RejectionReason::TooFewValidSamples),
@@ -1063,7 +1069,7 @@ mod tests {
                         confidence: Confidence::Medium,
                     },
                 },
-            ],
+            ]),
             vec![
                 Disposition::Withheld {
                     reference: "42-1700000000-cpu".to_owned(),
@@ -1097,7 +1103,7 @@ mod tests {
             },
             Resolution::StartTimeMismatch,
             None,
-            Vec::new(),
+            None,
             Vec::new(),
         );
         let rendered = render_explain(&reply, NOW).unwrap();

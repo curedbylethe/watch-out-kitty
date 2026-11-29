@@ -70,9 +70,12 @@ disposition per reported finding of that identity: `served`, `dismissed`, or
 `dispositions` list means nothing was reported. The served view is the one the
 suggestions reply carries: dismissed findings removed, then sorted and capped.
 A query that does not resolve to one process (`not_observed`,
-`start_time_mismatch` or `ambiguous`) carries `"report":null`, because no
-assessment happened. A PID absent from that tick resolves as `not_observed` with no
-evaluations; `explain` answers `unavailable` until suggestions are available; `dismiss`
+`start_time_mismatch` or `ambiguous`) carries `"report":null` and
+`"evaluations":null`, because no assessment happened. The daemon stores at most
+2,048 evaluation records per tick, two per identity in identity order; a
+resolved identity beyond that bound carries `"evaluations":null`, meaning it
+was not evaluated, never that every detector passed it. A PID absent from that
+tick resolves as `not_observed`; `explain` answers `unavailable` until suggestions are available; `dismiss`
 of an identity outside the served view, including a withheld one, answers
 `not_found`. A dismissed finding stays in the cached action state.
 

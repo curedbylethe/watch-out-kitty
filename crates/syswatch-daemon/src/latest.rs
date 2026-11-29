@@ -8,8 +8,8 @@ use syswatch_core::protocol::MAX_SUGGESTIONS;
 use syswatch_core::provenance::ProcessProvenance;
 use syswatch_core::update::{self, Version};
 use syswatch_core::{
-    AdvisoryFinding, AggregateSnapshot, AlertEvent, AlertPolicy, EvaluationRecord, FindingId,
-    HistoryLimits, ProcessSnapshot, SuggestionsSnapshot, SystemSnapshot, UpdateNotice, findings,
+    AdvisoryFinding, AggregateSnapshot, AlertEvent, AlertPolicy, FindingId, HistoryLimits,
+    ProcessSnapshot, SuggestionsSnapshot, SystemSnapshot, UpdateNotice, findings,
 };
 
 use crate::{dismissal::DismissedFindings, sampler::ProcessScan};
@@ -34,7 +34,6 @@ pub struct ActionState<'a> {
 pub struct LatestSnapshot {
     aggregate: Option<AggregateSnapshot>,
     processes: Option<ProcessScan>,
-    evaluations: Vec<EvaluationRecord>,
     dismissed: DismissedFindings,
     alerts: AlertPolicy,
     alert_events: Vec<AlertEvent>,
@@ -47,14 +46,17 @@ impl LatestSnapshot {
     pub fn set_aggregate(&mut self, aggregate: AggregateSnapshot) {
         self.aggregate = Some(aggregate);
     }
-    pub fn set_processes(&mut self, processes: ProcessScan) {
-        // One record per process per detector, and two detectors today. Sort by
-        // identity first: the sampler appends detector-major, so a plain prefix
-        // of the cap would keep the first detector only for later identities.
-        self.evaluations = processes.evaluations.clone();
-        self.evaluations
+    pub fn set_processes(&mut self, mut processes: ProcessScan) {
+        // Bound the stored records once, in place: one record per process per
+        // detector, and two detectors today. Sort by identity first: the
+        // sampler appends detector-major, so a plain prefix of the cap would
+        // keep the first detector only for later identities. An identity past
+        // the bound explains as not evaluated.
+        processes
+            .evaluations
             .sort_by_key(|record| (record.identity, record.kind));
-        self.evaluations
+        processes
+            .evaluations
             .truncate(HistoryLimits::default().max_processes * 2);
         self.refresh_dismissal();
         self.dismissed
@@ -131,7 +133,7 @@ impl LatestSnapshot {
         };
 
         let mut report = None;
-        let mut evaluations = Vec::new();
+        let mut evaluations = None;
         if let Resolution::Resolved {
             start_time_secs: start,
             ..
@@ -142,17 +144,17 @@ impl LatestSnapshot {
                 state: assessment.state,
                 reasons: assessment.reasons.clone(),
             });
-            for record in self
+            let mut found: Vec<DetectorEvaluation> = scan
                 .evaluations
                 .iter()
                 .filter(|record| record.identity == identity)
-            {
-                evaluations.push(DetectorEvaluation {
+                .map(|record| DetectorEvaluation {
                     kind: record.kind,
                     outcome: record.outcome.clone(),
-                });
-            }
-            evaluations.sort_by_key(|entry| entry.kind);
+                })
+                .collect();
+            found.sort_by_key(|entry| entry.kind);
+            evaluations = (!found.is_empty()).then_some(found);
         }
         let mut dispositions = Vec::new();
         if let Resolution::Resolved {
@@ -488,17 +490,28 @@ mod tests {
             ..rejected((pid, 1))
         }));
         let mut latest = LatestSnapshot::default();
-        latest.set_processes(scan_with_evaluations(vec![], vec![], records));
-        assert_eq!(latest.evaluations.len(), limit * 2);
-        assert!(latest.evaluations.iter().any(|record| {
+        latest.set_processes(scan_with_evaluations(
+            vec![process(limit as u32, 1)],
+            vec![],
+            records,
+        ));
+        let stored = &latest.processes.as_ref().unwrap().evaluations;
+        assert_eq!(stored.len(), limit * 2);
+        assert!(stored.iter().any(|record| {
             record.identity == ((limit - 1) as u32, 1) && record.kind == FindingKind::Detached
         }));
         assert!(
-            !latest
-                .evaluations
+            !stored
                 .iter()
                 .any(|record| record.identity == (limit as u32, 1))
         );
+        // The identity past the bound resolves but explains as not evaluated.
+        let explanation = latest.explanation(limit as u32, None).unwrap();
+        assert!(matches!(
+            explanation.resolution,
+            Resolution::Resolved { .. }
+        ));
+        assert_eq!(explanation.evaluations, None);
     }
 
     #[test]
@@ -569,12 +582,10 @@ mod tests {
                 start_time_secs: 1
             }
         );
-        assert_eq!(explanation.evaluations.len(), 1);
-        assert_eq!(explanation.evaluations[0].kind, FindingKind::Cpu);
-        assert_eq!(
-            explanation.evaluations[0].outcome,
-            reported_record(id).outcome
-        );
+        let evaluations = explanation.evaluations.unwrap();
+        assert_eq!(evaluations.len(), 1);
+        assert_eq!(evaluations[0].kind, FindingKind::Cpu);
+        assert_eq!(evaluations[0].outcome, reported_record(id).outcome);
         assert_eq!(
             explanation.dispositions,
             vec![Disposition::Served {
@@ -616,7 +627,7 @@ mod tests {
         let explanation = latest.explanation(99, None).unwrap();
         assert_eq!(explanation.resolution, Resolution::NotObserved);
         assert_eq!(explanation.report, None);
-        assert!(explanation.evaluations.is_empty());
+        assert_eq!(explanation.evaluations, None);
         assert!(explanation.dispositions.is_empty());
     }
 
