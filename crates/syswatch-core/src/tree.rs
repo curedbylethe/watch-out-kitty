@@ -611,6 +611,7 @@ mod tests {
             executable: None,
             program: Some(program.into()),
             owner_uid: owner,
+            service: None,
             parent,
         }
     }

@@ -43,6 +43,7 @@ fn provenance() -> BTreeMap<(u32, u64), ProcessProvenance> {
                 executable: None,
                 program: Some("worker".into()),
                 owner_uid: Some(501),
+                service: None,
                 parent,
             };
             (row.identity(), row)

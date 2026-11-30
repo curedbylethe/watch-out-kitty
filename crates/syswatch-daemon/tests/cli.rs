@@ -685,6 +685,7 @@ fn tree_findings_are_served_once_and_dismissible_against_a_live_daemon() {
         executable: None,
         program: None,
         owner_uid: None,
+        service: None,
         parent,
     };
     let scan_provenance = std::collections::BTreeMap::from([
