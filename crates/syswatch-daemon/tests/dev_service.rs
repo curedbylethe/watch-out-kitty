@@ -29,6 +29,10 @@ use syswatch_core::{
     },
     listener::{BindScope, ListenerEvidence, ListenerObservation},
     protocol::{PROTOCOL_VERSION, ProtocolError, Request, RequestCommand, Response, encode_line},
+    preflight::{
+        self, PreflightConclusion, PreflightObservation, PreflightReason, PreflightRequest,
+        RequestedAction,
+    },
     provenance::{ParentContext, ProcessProvenance},
     service_role::{ServiceRole, ServiceRoleHint, classify},
     session::{SessionEvidence, TerminalEvidence},
@@ -675,6 +679,28 @@ fn ac2_loopback_and_wildcard_share_a_port_without_changing_confidence() {
             Some(3099)
         );
     }
+
+    let wildcard = findings
+        .iter()
+        .find(|finding| finding.id.pid == 43)
+        .expect("wildcard finding");
+    let scan = fixture.scan();
+    let assessment = preflight::assess(
+        &PreflightRequest {
+            finding: wildcard.id,
+            action: RequestedAction::Close,
+            now_ms: NOW_MS,
+            max_observation_age_ms: 60_000,
+        },
+        Some(&PreflightObservation {
+            processes: &scan.processes,
+            provenance: &scan.provenance,
+            observed_at_ms: scan.observed_at_ms,
+            monitor: (CLAUDE_PID, START),
+        }),
+    );
+    assert_eq!(assessment.conclusion, PreflightConclusion::Denied);
+    assert_eq!(assessment.reasons, vec![PreflightReason::NotActionable]);
 }
 
 #[test]

@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn listener_refresh_runs_on_its_own_cadence() {
-        let (clock, _) = FakeClock::new(Instant::now(), 5);
+        let (clock, _) = FakeClock::new(Instant::now(), 7);
         let config = config(1, 2)
             .with_listener_interval(Duration::from_secs(6))
             .unwrap();
@@ -271,7 +271,7 @@ mod tests {
                 .iter()
                 .filter(|name| **name == "listener")
                 .count(),
-            1
+            2
         );
     }
 }
