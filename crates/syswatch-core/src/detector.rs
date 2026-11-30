@@ -1731,8 +1731,18 @@ impl Detector for DuplicateWorkerDetector {
                 ),
                 evidence,
             });
-            for member in idle_members {
-                reported.insert(member.identity, (member.observed_at_ms, confidence));
+            for member in &idle_members {
+                if member.identity == anchor.identity {
+                    reported.insert(member.identity, (member.observed_at_ms, confidence));
+                } else {
+                    rejections.insert(
+                        member.identity,
+                        (
+                            Some(member.observed_at_ms),
+                            RejectionReason::GroupPeerReported,
+                        ),
+                    );
+                }
             }
         }
 
@@ -4832,11 +4842,14 @@ mod tests {
                 assert!(!finding.explanation.contains(forbidden), "{forbidden}");
             }
             assert_eq!(records.len(), 3);
-            assert!(
-                records
-                    .iter()
-                    .all(|record| matches!(record.outcome, EvaluationOutcome::Reported { .. }))
-            );
+            assert!(matches!(
+                records[0].outcome,
+                EvaluationOutcome::Reported { .. }
+            ));
+            assert!(records[1..].iter().all(|record| matches!(
+                record.outcome,
+                EvaluationOutcome::Rejected(RejectionReason::GroupPeerReported)
+            )));
         }
 
         #[test]

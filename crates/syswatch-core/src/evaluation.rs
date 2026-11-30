@@ -101,6 +101,8 @@ pub enum RejectionReason {
     InsufficientHistory,
     /// Too few peers, too few idle peers, or no corroborated supervision.
     RedundancyUncorroborated,
+    /// An idle peer belongs to a reported group anchored at another peer.
+    GroupPeerReported,
     /// A group member had a positive interactive terminal association.
     MultipleSessions,
     /// The executable role was not recognized from a basename token.
