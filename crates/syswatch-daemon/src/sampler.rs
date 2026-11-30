@@ -80,8 +80,10 @@ impl Sampler for LiveSampler {
         let provenance = self.collector.provenance().clone();
         let session_evidence = self.collector.session_evidence().clone();
         self.resolve_cache.clear();
+        // History is capped, so a scan can name identities it no longer retains.
         let observations: BTreeMap<_, _> = provenance
             .iter()
+            .filter(|(identity, _)| self.history.get(**identity).is_some())
             .filter_map(|(identity, provenance)| {
                 provenance
                     .executable
@@ -272,7 +274,9 @@ mod tests {
         let with_paths: Vec<_> = scan
             .provenance
             .iter()
-            .filter(|(_, provenance)| provenance.executable.is_some())
+            .filter(|(identity, provenance)| {
+                provenance.executable.is_some() && sampler.history().get(**identity).is_some()
+            })
             .map(|(identity, _)| *identity)
             .collect();
         assert!(!with_paths.is_empty());
