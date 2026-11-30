@@ -4351,6 +4351,21 @@ mod tests {
             assert!(findings.is_empty(), "{findings:?}");
         }
 
+        #[test]
+        fn versions_are_ordered_numerically() {
+            let members = [OLDER, NEWER];
+            let h = history(
+                &members,
+                &idle_ticks(vec![Some(family("2.1.9")), Some(family("2.1.10"))]),
+            );
+            let rows = scan(vec![row(OLDER), row(NEWER)]);
+            let (findings, _) = evaluate(&h, &rows, &session(&members), NOW_MS);
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let generation = findings[0].evidence.generation.as_ref().unwrap();
+            assert_eq!(generation.older_version.as_deref(), Some("2.1.9"));
+            assert_eq!(generation.newer_version.as_deref(), Some("2.1.10"));
+        }
+
         fn rejection(
             records: &[EvaluationRecord],
             identity: (u32, u64),
@@ -4534,10 +4549,11 @@ mod tests {
                 &members,
                 &idle_ticks(vec![Some(family("2.1.330")), Some(family("2.1.332"))]),
             );
-            let rows = scan(vec![row(reused)]);
-            let (findings, records) = evaluate(&h, &rows, &session(&[reused]), NOW_MS);
-            assert!(findings.is_empty(), "{findings:?}");
-            assert!(records.iter().all(|record| record.identity == reused));
+            let rows = scan(vec![row(OLDER), row(reused)]);
+            let (findings, records) = evaluate(&h, &rows, &session(&members), NOW_MS);
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].id.identity(), OLDER);
+            assert_eq!(records.len(), 2);
             assert_eq!(
                 rejection(&records, reused),
                 Some(&RejectionReason::NoNewerGenerationObserved)
@@ -5034,14 +5050,20 @@ mod tests {
                 .iter()
                 .map(|_| family(ExecutableRole::Daemon, "apps"))
                 .collect();
-            let h = history(&members, &families, &[]);
-            let rows = rows(&MEMBERS, &[501; 3], parent_of(SUPERVISOR));
-            let s = sessions(&MEMBERS, &[Some(1); 3], &[Some(0); 3]);
+            let h = history(&MEMBERS, &families[..MEMBERS.len()], &[]);
+            let rows = rows(&members, &[501; 4], parent_of(SUPERVISOR));
+            let s = sessions(&members, &[Some(1); 4], &[Some(0); 4]);
             let (findings, records) = evaluate_worker(&h, &rows, &s);
 
             assert_eq!(findings.len(), 1, "{findings:?}");
             assert_eq!(findings[0].id.identity(), MEMBERS[0]);
-            assert!(records.iter().all(|record| record.identity != reused));
+            assert!(records.iter().any(|record| {
+                record.identity == reused
+                    && matches!(
+                        record.outcome,
+                        EvaluationOutcome::Rejected(RejectionReason::NoHistoryRow)
+                    )
+            }));
         }
 
         #[test]

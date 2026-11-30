@@ -451,6 +451,27 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn relative_and_dangling_links_resolve_to_their_target_basename() {
+        let tree = TempTree::new();
+        tree.file("real/worker/2.0.0/worker");
+        let relative = tree.path("worker-link");
+        symlink(Path::new("real/worker/2.0.0/worker"), &relative);
+        let observed = ResolveCache::new().observe(&relative);
+        assert_eq!(observed.family.program_key, "worker");
+        assert_eq!(observed.family.version, Some(ExeVersion("2.0.0".into())));
+        assert_eq!(observed.family.link_state, LinkState::Symlink { hops: 1 });
+        assert!(!observed.missing);
+
+        let dangling = tree.path("dangling");
+        symlink(Path::new("real/worker/2.0.0/missing"), &dangling);
+        let observed = ResolveCache::new().observe(&dangling);
+        assert_eq!(observed.family.program_key, "missing");
+        assert_eq!(observed.family.link_state, LinkState::Symlink { hops: 1 });
+        assert!(observed.missing);
+    }
+
     #[test]
     fn family_key_is_stable_across_users() {
         let cache = ResolveCache::new();
