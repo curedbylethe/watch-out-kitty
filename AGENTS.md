@@ -83,6 +83,18 @@ start time comes from the same scan. A zero start time is an unverifiable identi
 advisory findings and eligibility exclude it, while read-only telemetry still
 shows it. A matching PID or program label does not validate identity.
 
+Listener metadata is also collector advisory metadata keyed by
+`(pid, start_time_secs)`: a closed port and bind scope observed on a slow cadence,
+never a connection, peer, path, or socket inode. One pass reads at most 64
+candidate identities — those with a recognized service role — and retains at
+most 4 endpoints per identity, dropping port 0. The pass runs at most once per
+60-second listener interval on the daemon main loop, never on a process scan or
+a `suggestions` request; a pass slower than the interval is not retried early.
+The probe is macOS-only and other platforms yield no observation. A `None`
+observation means never probed or unreadable; `Some` with no endpoints means
+read and not listening. Listener metadata is never serialized and never crosses
+the socket.
+
 The daemon evaluates advisory findings during process sampling and serves the
 most recent cached result through the read-only `suggestions` request. Requests
 never recompute findings. The reply carries finding identity, confidence,
