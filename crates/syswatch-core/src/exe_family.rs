@@ -181,7 +181,7 @@ impl ResolveCache {
             }
         }
 
-        let (canonical, hops, resolved) = bounded_resolve(path);
+        let (canonical, hops, resolved, exists) = bounded_resolve(path);
         let resolved = resolved && canonical.file_name().is_some();
         let canonical = if resolved {
             canonical
@@ -195,14 +195,7 @@ impl ResolveCache {
         } else {
             LinkState::Symlink { hops }
         };
-        let exists = resolved
-            && match fs::metadata(&canonical) {
-                Ok(_) => true,
-                Err(error) => !matches!(
-                    error.kind(),
-                    ErrorKind::NotFound | ErrorKind::NotADirectory
-                ),
-            };
+        let exists = resolved && exists;
 
         let mut state = self.state.borrow_mut();
         if state.entries.len() >= RESOLVE_CACHE_CAP
@@ -249,43 +242,72 @@ fn steps(path: &Path) -> VecDeque<Step> {
 
 /// Resolves each component in order, following symlinks with a hard hop bound.
 /// The boolean says whether the walk completed within the bound.
-fn bounded_resolve(path: &Path) -> (PathBuf, u8, bool) {
+fn bounded_resolve(path: &Path) -> (PathBuf, u8, bool, bool) {
     let mut pending = steps(path);
     let mut resolved = PathBuf::new();
     let mut hops = 0u8;
+    let mut exists = false;
+    let mut last_was_parent = false;
 
     while let Some(step) = pending.pop_front() {
         match step {
-            Step::Root(root) => resolved.push(root),
+            Step::Root(root) => {
+                resolved.push(root);
+                last_was_parent = false;
+            }
             Step::Parent => {
                 resolved.pop();
+                last_was_parent = true;
             }
             Step::Normal(part) => {
                 resolved.push(&part);
-                if let Ok(metadata) = fs::symlink_metadata(&resolved)
-                    && metadata.file_type().is_symlink()
-                {
-                    hops += 1;
-                    if hops > MAX_LINK_HOPS {
-                        return (resolved, hops, false);
-                    }
-                    match fs::read_link(&resolved) {
-                        Ok(target) => {
-                            resolved.pop();
-                            if target.is_absolute() {
-                                resolved.clear();
+                last_was_parent = false;
+                match fs::symlink_metadata(&resolved) {
+                    Ok(metadata) => {
+                        exists = true;
+                        if metadata.file_type().is_symlink() {
+                            hops += 1;
+                            if hops > MAX_LINK_HOPS {
+                                return (resolved, hops, false, exists);
                             }
-                            for step in steps(&target).into_iter().rev() {
-                                pending.push_front(step);
+                            match fs::read_link(&resolved) {
+                                Ok(target) => {
+                                    resolved.pop();
+                                    if target.is_absolute() {
+                                        resolved.clear();
+                                    }
+                                    for step in steps(&target).into_iter().rev() {
+                                        pending.push_front(step);
+                                    }
+                                }
+                                Err(_) => return (resolved, hops, false, exists),
                             }
                         }
-                        Err(_) => return (resolved, hops, false),
+                    }
+                    Err(error) => {
+                        exists = !matches!(
+                            error.kind(),
+                            ErrorKind::NotFound | ErrorKind::NotADirectory
+                        );
                     }
                 }
             }
         }
     }
-    (resolved, hops, true)
+    if last_was_parent {
+        exists = path_exists(&resolved);
+    }
+    (resolved, hops, true, exists)
+}
+
+fn path_exists(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => !matches!(
+            error.kind(),
+            ErrorKind::NotFound | ErrorKind::NotADirectory
+        ),
+    }
 }
 
 fn capped_basename(name: &OsStr) -> Option<String> {
