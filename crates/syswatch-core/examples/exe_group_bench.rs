@@ -161,6 +161,12 @@ fn main() {
         "every retained non-warm-up tick is idle"
     );
 
+    let (worker_warmup, _) = worker.evaluate(&view, &config);
+    assert!(
+        worker_warmup.is_empty(),
+        "a duplicate-worker group is not reported here"
+    );
+
     let mut findings = 0;
     let mut records = 0;
     let started = Instant::now();
@@ -174,6 +180,7 @@ fn main() {
     }
     let total_us = started.elapsed().as_micros();
     assert_eq!(records, EVALUATIONS as usize * NODE_COUNT as usize * 2);
+    assert_eq!(findings, EVALUATIONS as usize);
 
     println!(
         "scans={SCANS} nodes={NODE_COUNT} findings_per_eval={} evaluations={EVALUATIONS} total_us={total_us} per_eval_us={}",
