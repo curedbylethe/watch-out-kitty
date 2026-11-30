@@ -71,8 +71,6 @@ pub struct ExecutableObservation {
     pub family: ExecutableFamily,
     /// One cached `metadata` check reports the canonical path as absent.
     pub missing: bool,
-    /// Family key or version differs from the caller-supplied previous view.
-    pub replaced: bool,
 }
 
 #[derive(Clone)]
@@ -115,25 +113,8 @@ impl ResolveCache {
         state.order.clear();
     }
 
-    /// Observes a path with no previous view to compare against.
+    /// Observes a path.
     pub fn observe(&self, path: &Path) -> ExecutableObservation {
-        self.observe_inner(path, None)
-    }
-
-    /// Observes a path against the caller-supplied previous observation.
-    pub fn observe_with_previous(
-        &self,
-        path: &Path,
-        previous: &ExecutableObservation,
-    ) -> ExecutableObservation {
-        self.observe_inner(path, Some(previous))
-    }
-
-    fn observe_inner(
-        &self,
-        path: &Path,
-        previous: Option<&ExecutableObservation>,
-    ) -> ExecutableObservation {
         let (family, missing) = if path.as_os_str().is_empty() || !path.is_absolute() {
             (
                 ExecutableFamily {
@@ -162,15 +143,7 @@ impl ResolveCache {
                 (family_from(&canonical, link_state), !exists)
             }
         };
-        let replaced = previous.is_some_and(|previous| {
-            previous.family.family_key() != family.family_key()
-                || previous.family.version != family.version
-        });
-        ExecutableObservation {
-            family,
-            missing,
-            replaced,
-        }
+        ExecutableObservation { family, missing }
     }
 
     fn cached_resolution(&self, path: &Path) -> (PathBuf, LinkState, bool) {
@@ -692,7 +665,6 @@ mod tests {
         assert!(observed.missing);
         assert_eq!(observed.family.program_key, "x");
         assert_eq!(observed.family.link_state, LinkState::Direct);
-        assert!(!observed.replaced);
     }
 
     #[test]
@@ -707,19 +679,6 @@ mod tests {
         assert!(relative.missing);
     }
 
-    #[test]
-    fn replaced_flag_reflects_the_previous_observation() {
-        let cache = ResolveCache::new();
-        let first = cache.observe(Path::new("/opt/alpha/x/2.1.330/x"));
-        let same = cache.observe_with_previous(Path::new("/opt/alpha/x/2.1.330/x"), &first);
-        let moved = cache.observe_with_previous(Path::new("/opt/beta/x/2.1.330/x"), &first);
-        let newer = cache.observe_with_previous(Path::new("/opt/alpha/x/2.1.332/x"), &first);
-        let other = cache.observe_with_previous(Path::new("/opt/alpha/y/2.1.330/y"), &first);
-        assert!(!same.replaced);
-        assert!(moved.replaced);
-        assert!(newer.replaced);
-        assert!(other.replaced);
-    }
 
     #[test]
     fn resolve_cache_is_bounded_and_clear_discards_entries() {
