@@ -70,9 +70,24 @@ pub struct TreeCoverage {
     pub latest_ms: u64,
 }
 
-// shortcut: membership is derived from `first_seen_ms`/`disappeared_at_ms`, not
-// recomputed per tick; an identity that is silently reparented without leaving the
-// sample is not detected. Upgrade when a per-tick parentage history exists.
+// Two coverage modes over one retained window. `coverage()` keeps the full
+// window for abandonment, whose evidence needs the pre-change ticks. Tree
+// findings use `coverage_since_parent_change()`, which starts no earlier than
+// the latest in-window member parent change: membership is still one scan's
+// validated forest, not recomputed per tick.
+//
+// A parent that leaves the sample already ends the window through `exit_ms`. A
+// parent whose pid is reused keeps the same `parent_pid` value, so a reparent
+// hidden by reuse remains a limit.
+
+/// Where a coverage window may start.
+#[derive(Clone, Copy)]
+enum CoverageStart {
+    /// The full retained window.
+    Retained,
+    /// No earlier than the latest member parent change observed in the window.
+    AfterParentChange,
+}
 
 /// Joins retained observations of the current member set on `timestamp_ms`.
 ///
@@ -84,6 +99,25 @@ pub fn coverage(
     members: &[(u32, u64)],
     now_ms: u64,
 ) -> Option<TreeCoverage> {
+    coverage_with(history, members, now_ms, CoverageStart::Retained)
+}
+
+/// Joins retained observations like [`coverage`], but starts no earlier than
+/// the latest tick at which any member's parent pid changed.
+pub(crate) fn coverage_since_parent_change(
+    history: &ProcessHistory,
+    members: &[(u32, u64)],
+    now_ms: u64,
+) -> Option<TreeCoverage> {
+    coverage_with(history, members, now_ms, CoverageStart::AfterParentChange)
+}
+
+fn coverage_with(
+    history: &ProcessHistory,
+    members: &[(u32, u64)],
+    now_ms: u64,
+    start: CoverageStart,
+) -> Option<TreeCoverage> {
     let mut records: BTreeMap<(u32, u64), &ProcessRecord> = BTreeMap::new();
     for &identity in members {
         records.insert(identity, history.get(identity)?);
@@ -94,6 +128,13 @@ pub fn coverage(
     let anchor_id = *anchor.0;
 
     let join_ms = records.values().map(|record| record.first_seen_ms).max()?;
+    let join_ms = match start {
+        CoverageStart::Retained => join_ms,
+        CoverageStart::AfterParentChange => match latest_parent_change_ms(&records) {
+            Some(changed_ms) => join_ms.max(changed_ms),
+            None => join_ms,
+        },
+    };
     let exit_ms = records
         .values()
         .filter_map(|record| record.disappeared_at_ms)
@@ -167,6 +208,26 @@ pub fn coverage(
         span_ms,
         latest_ms,
     })
+}
+
+/// Timestamp of the latest observation pair whose parent pid changed, across
+/// members. `None` means denied or unavailable, not absent, so a pair counts
+/// only when both sides are `Some`. Observations are in scan order, so the later
+/// observation's timestamp is used; a member that changes twice binds at its
+/// later change.
+fn latest_parent_change_ms(records: &BTreeMap<(u32, u64), &ProcessRecord>) -> Option<u64> {
+    let mut latest = None;
+    for record in records.values() {
+        let observations = record.observations();
+        for (before, now) in observations.iter().zip(observations.iter().skip(1)) {
+            if let (Some(before_pid), Some(now_pid)) = (before.parent_pid, now.parent_pid)
+                && before_pid != now_pid
+            {
+                latest = Some(latest.map_or(now.timestamp_ms, |ms: u64| ms.max(now.timestamp_ms)));
+            }
+        }
+    }
+    latest
 }
 
 /// Returns validated ancestors, nearest first, without crossing an

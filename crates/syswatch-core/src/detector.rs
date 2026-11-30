@@ -513,7 +513,8 @@ impl Detector for IdleProcessTreeDetector {
                 records.push(reject(RejectionReason::TreeTooSmall, Some(newest_ms)));
                 continue;
             }
-            let Some(coverage) = tree::coverage(view.history, &members.identities, view.now_ms)
+            let Some(coverage) =
+                tree::coverage_since_parent_change(view.history, &members.identities, view.now_ms)
             else {
                 records.push(reject(RejectionReason::TreeCpuIncomplete, Some(newest_ms)));
                 continue;
