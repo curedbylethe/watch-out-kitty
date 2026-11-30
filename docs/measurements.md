@@ -27,6 +27,18 @@ variables are not collected. Provenance is not part of `ProcessSnapshot` or the
 processes, and preflight reads both from one scan. Provenance never crosses the
 socket.
 
+Listening-endpoint evidence is a bounded, macOS-only measurement. A separate
+pass probes at most 64 identities with a recognized service role once per
+60-second interval, on the daemon main loop and never on a process scan or a
+`suggestions` request. At most 4 listening endpoints per identity are kept, ordered
+by port, with port 0 dropped; each endpoint records only a local port and a
+closed bind scope (loopback, wildcard, specific, unknown). No connection, peer
+address, path, socket inode, or argument string is retained or serialized. Other
+platforms return no observation. The platform reader is a thin libproc adapter;
+its binary layout is checked by compile-time assertions but the syscall itself
+cannot be exercised in CI, which runs on Linux. Verify the reader manually with
+a local listener on macOS, as recorded in the pull request.
+
 ### Advisory findings
 
 An advisory finding describes a process identity, finding kind, confidence,
