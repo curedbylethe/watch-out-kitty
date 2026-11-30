@@ -118,6 +118,9 @@ impl Fixture {
                     .map(|&pid| snapshot(pid, START, Some(parent), memory)),
             );
             history.record_scan(at, &processes);
+            for &pid in &services {
+                history.mark_detached((pid, START), at);
+            }
         }
         self.history = history;
 
@@ -384,6 +387,7 @@ fn ac1_forgotten_http_server_is_reported_once_without_a_memory_gate() {
     assert!(service.observed.age_secs >= 432_000);
     assert_eq!(service.observed.terminal, TerminalEvidence::Absent);
     assert_eq!(service.observed.parent, ParentSignal::Changed);
+    assert!(service.observed.detached_scans > 0);
     assert_eq!(service.inferred.role, ServiceRole::PythonHttpServer);
     assert_eq!(service.inferred.port_hint, Some(3099));
 
@@ -675,55 +679,150 @@ fn ac2_loopback_and_wildcard_share_a_port_without_changing_confidence() {
 
 #[test]
 fn ac2_port_reuse_does_not_attach_a_stale_observation() {
-    // The old identity is gone; a different identity owns the same port.
-    let mut new = Fixture::new(&[43]);
-    let mut history = ProcessHistory::new();
-    for (index, &at) in stamps(NOW_MS + 1_000).iter().enumerate() {
-        let parent = if index >= 3 { SH_PID } else { CLAUDE_PID };
-        history.record_scan(
+    let dir = TempDir::new();
+    let old = Fixture::positive();
+    let (server, latest, socket) = seeded_server(&dir, old.scan());
+    let served = suggestions(&socket);
+    assert!(served.contains("\"kind\":\"dev_service\""), "{served}");
+    assert!(served.contains("\"pid\":42"), "{served}");
+
+    let reused = (43, START + 10);
+    let now = NOW_MS + 1_000;
+
+    let mut history = old.history.clone();
+    history.record_scan(
+        now,
+        &[
+            snapshot(CLAUDE_PID, START, None, MEMORY),
+            snapshot(SH_PID, START, Some(CLAUDE_PID), MEMORY),
+            snapshot(SUPERVISOR_PID, START, None, MEMORY),
+            snapshot(reused.0, reused.1, Some(SH_PID), MEMORY),
+        ],
+    );
+    history.mark_detached(reused, now);
+
+    let mut provenance = old.provenance.clone();
+    provenance.remove(&SERVICE);
+    provenance.insert(
+        reused,
+        ProcessProvenance {
+            pid: reused.0,
+            start_time_secs: reused.1,
+            executable: None,
+            program: Some("python3".into()),
+            owner_uid: Some(501),
+            service: Some(ServiceRoleHint {
+                role: ServiceRole::PythonHttpServer,
+                port_hint: Some(3099),
+            }),
+            listeners: None,
+            parent: ParentContext::Resolved {
+                pid: SH_PID,
+                start_time_secs: START,
+            },
+        },
+    );
+    let mut session = old.session.clone();
+    session.remove(&SERVICE);
+    session.insert(
+        reused,
+        SessionEvidence {
+            pid: reused.0,
+            start_time_secs: reused.1,
+            pgrp: Some(0),
+            session: None,
+            tty: Some(-1),
+            tpgid: Some(-1),
+        },
+    );
+    let mut next = Fixture {
+        now_ms: now,
+        services: vec![reused.0],
+        history,
+        provenance,
+        session,
+        memory: MEMORY,
+    };
+
+    fn scan(fixture: &Fixture) -> ProcessScan {
+        let (findings, evaluations) = fixture.evaluate();
+        ProcessScan {
+            processes: vec![
+                snapshot(CLAUDE_PID, START, None, MEMORY),
+                snapshot(SH_PID, START, Some(CLAUDE_PID), MEMORY),
+                snapshot(SUPERVISOR_PID, START, None, MEMORY),
+                snapshot(43, START + 10, Some(SH_PID), MEMORY),
+            ],
+            observed_at_ms: fixture.now_ms,
+            suggestions: Some(SuggestionsSnapshot {
+                evaluated_at_ms: fixture.now_ms,
+                processes_updated_at_ms: fixture.now_ms,
+                findings,
+            }),
+            provenance: fixture.provenance.clone(),
+            session_evidence: fixture.session.clone(),
+            monitor: Some((999_999, 999_999)),
+            evaluations,
+            report: fixture.report(),
+        }
+    }
+
+    // The old identity exits; the new identity is unprobed at first.
+    let (_, records) = next.evaluate();
+    assert!(records.iter().any(|record| {
+        record.identity == SERVICE
+            && record.kind == FindingKind::DevService
+            && record.outcome == EvaluationOutcome::Rejected(RejectionReason::Disappeared)
+    }));
+    latest.lock().unwrap().set_processes(scan(&next));
+    let reply = suggestions(&socket);
+    assert!(!reply.contains("\"pid\":42"), "{reply}");
+    assert!(!reply.contains("\"kind\":\"dev_service\""), "{reply}");
+
+    for index in 1..7 {
+        let at = now + index * 24_000;
+        next.history.record_scan(
             at,
             &[
                 snapshot(CLAUDE_PID, START, None, MEMORY),
                 snapshot(SH_PID, START, Some(CLAUDE_PID), MEMORY),
                 snapshot(SUPERVISOR_PID, START, None, MEMORY),
-                snapshot(43, START, Some(parent), MEMORY),
+                snapshot(reused.0, reused.1, Some(SH_PID), MEMORY),
             ],
         );
+        next.history.mark_detached(reused, at);
     }
-    new.history = history;
-    new.now_ms = NOW_MS + 1_000;
-    new.service_row(43).listeners = Some(ListenerObservation {
-        observed_at_ms: NOW_MS + 500,
+    next.now_ms = now + 6 * 24_000;
+
+    // Its own observation, made after the old one, is the one that attaches.
+    next.provenance.get_mut(&reused).unwrap().listeners = Some(ListenerObservation {
+        observed_at_ms: next.now_ms - 5_000,
         endpoints: vec![ListenerEvidence {
             port: 3099,
             bind: BindScope::Loopback,
         }],
     });
-    let (findings, _) = new.evaluate();
+    let (findings, _) = next.evaluate();
     assert_eq!(findings.len(), 1, "{findings:?}");
-    assert_eq!(findings[0].id.pid, 43);
-    assert_eq!(
-        findings[0]
-            .evidence
-            .service
-            .as_ref()
-            .unwrap()
-            .observed
-            .endpoint
-            .port,
-        Some(3099)
-    );
-    assert_eq!(
-        findings[0]
-            .evidence
-            .service
-            .as_ref()
-            .unwrap()
-            .observed
-            .endpoint
-            .observed_age_secs,
-        Some(0)
-    );
+    assert_eq!(findings[0].id.identity(), reused);
+    let endpoint = &findings[0]
+        .evidence
+        .service
+        .as_ref()
+        .unwrap()
+        .observed
+        .endpoint;
+    assert_eq!(endpoint.port, Some(3099));
+    assert_eq!(endpoint.state, EndpointState::Observed);
+    assert_eq!(endpoint.observed_age_secs, Some(5));
+
+    latest.lock().unwrap().set_processes(scan(&next));
+    let reply = suggestions(&socket);
+    assert!(reply.contains("\"pid\":43"), "{reply}");
+    assert!(reply.contains("\"start_time_secs\":1700000010"), "{reply}");
+    assert!(reply.contains("\"kind\":\"dev_service\""), "{reply}");
+    assert!(!reply.contains("\"pid\":42"), "{reply}");
+    server.shutdown().unwrap();
 }
 
 #[test]
