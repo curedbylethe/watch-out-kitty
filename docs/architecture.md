@@ -27,7 +27,9 @@ one scan's provenance. An edge needs a parent identity from the same scan; an
 unvalidated or missing parent truncates the subtree. The detector in
 `detector.rs` selects user-owned roots without a controlling terminal; root
 subtrees are disjoint, so each node belongs to at most one root's subtree. It derives coverage by joining member
-observations on scan timestamps from bounded history. Evidence carries aggregate
+observations on scan timestamps from bounded history; coverage starts no earlier
+than the latest in-window member parent change, and a parent pid that is reused
+keeps the same value, so a reparent hidden by reuse remains a limit. Evidence carries aggregate
 member and root-child counts, summed resident bytes and summed CPU; summed
 resident bytes are a plain sum, not reclaimable memory. Before the daemon serves
 suggestions, `suppress_overlaps` drops nested tree findings, drops a tree whose
@@ -46,7 +48,9 @@ It reads parent identity transitions from bounded process history and the curren
 parent identity from one scan's provenance. A candidate is a reportable root with
 no active terminal, a long-lived start time, and retained ticks spanning enough
 time. It evaluates the current tree members across retained ticks without
-recomputing membership for each tick. It needs a lifecycle signal: a resolved parent identity change or the loss
+recomputing membership for each tick, and it keeps the full retained window
+rather than starting after a parent change, because its pre-change ticks
+corroborate a parent change or loss. It needs a lifecycle signal: a resolved parent identity change or the loss
 of the previous parent identity. A second observed signal must corroborate it:
 sustained low CPU across the retained ticks. Signals inferred from one tick,
 such as age, detached context or lingering descendants, cannot form that pair.
