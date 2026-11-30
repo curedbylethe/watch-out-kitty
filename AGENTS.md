@@ -67,9 +67,11 @@ matches the full identity, so a reference cannot select a process whose PID was 
 read-only and performs no process action. Process names use lossy decoding and may contain
 replacement characters.
 Process provenance is collector advisory metadata keyed by `(pid, start_time_secs)`;
-`None` means denied or unavailable. Only the capped file name of `argv[0]` is
-retained in provenance; full arguments are not exposed or serialized through
-snapshots or IPC. Environment variables are not collected. Provenance is not
+`None` means denied or unavailable. A bounded argument prefix (at most 8 arguments,
+512 bytes) is inspected during collection solely to classify a recognized service
+role; only a closed role enum and an optional port hint are retained in provenance;
+no argument string, path, or full command line is retained, exposed, or serialized.
+Environment variables are not collected. Provenance is not
 serialized. The daemon stores each scan's provenance with that scan's processes
 (`ProcessScan`), so in-daemon preflight observes one scan. Provenance never
 crosses the socket: a separate reply could read a newer scan than the processes
