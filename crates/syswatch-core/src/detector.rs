@@ -2180,6 +2180,7 @@ mod tests {
             executable: None,
             program: Some(program.into()),
             owner_uid: owner,
+            service: None,
             parent,
         }
     }
@@ -3098,6 +3099,7 @@ mod tests {
                 executable: None,
                 program: Some(program.into()),
                 owner_uid: Some(owner_uid),
+                service: None,
                 parent,
             }
         }
@@ -4265,6 +4267,7 @@ mod tests {
                 executable: None,
                 program: Some("claude".into()),
                 owner_uid: Some(501),
+                service: None,
                 parent: ParentContext::NoParent,
             }
         }

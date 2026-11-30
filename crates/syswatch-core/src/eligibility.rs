@@ -347,6 +347,7 @@ mod tests {
             executable: None,
             program: program.map(str::to_owned),
             owner_uid,
+            service: None,
             parent,
         }
     }

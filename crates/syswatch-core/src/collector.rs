@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -10,6 +10,9 @@ use sysinfo::{MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, Sys
 use crate::eligibility::walk_ancestry;
 use crate::history::HistoryLimits;
 use crate::provenance::{ParentContext, ProcessProvenance};
+use crate::service_role::{
+    MAX_INSPECTED_ARGS, MAX_INSPECTED_BYTES, ServiceRoleHint, classify, is_known_runtime,
+};
 use crate::session::{SessionEvidence, collect_session_evidence};
 use crate::snapshot::{AggregateSnapshot, MemorySnapshot, ProcessSnapshot, SystemSnapshot};
 
@@ -103,6 +106,10 @@ impl Collector {
             .map(|process| {
                 let pid = process.pid().as_u32();
                 let start_time_secs = process.start_time();
+                let cmd = process.cmd();
+                let program =
+                    crate::provenance::program_label(cmd.first().map(|arg| arg.as_os_str()));
+                let service = service_hint(program.as_deref(), cmd);
                 (
                     process_snapshot(
                         pid,
@@ -116,10 +123,9 @@ impl Collector {
                         pid,
                         start_time_secs,
                         executable: process.exe().map(Path::to_path_buf),
-                        program: crate::provenance::program_label(
-                            process.cmd().first().map(|arg| arg.as_os_str()),
-                        ),
+                        program,
                         owner_uid: process.user_id().map(|uid| **uid),
+                        service,
                         parent_pid: process.parent().map(Pid::as_u32),
                     },
                 )
@@ -188,12 +194,34 @@ impl Collector {
     }
 }
 
+/// Inspects a bounded argument prefix only for runtime programs.
+///
+/// No argument string is retained beyond this call; only the classification
+/// survives.
+fn service_hint(program: Option<&str>, cmd: &[OsString]) -> Option<ServiceRoleHint> {
+    let program = program?;
+    if !is_known_runtime(program) {
+        return None;
+    }
+    let mut args = Vec::with_capacity(MAX_INSPECTED_ARGS.min(cmd.len().saturating_sub(1)));
+    let mut bytes = 0usize;
+    for arg in cmd.iter().skip(1) {
+        if args.len() >= MAX_INSPECTED_ARGS || bytes.saturating_add(arg.len()) > MAX_INSPECTED_BYTES
+        {
+            break;
+        }
+        bytes += arg.len();
+        args.push(arg.to_string_lossy().into_owned());
+    }
+    Some(classify(program, &args))
+}
 struct RawProvenance {
     pid: u32,
     start_time_secs: u64,
     executable: Option<PathBuf>,
     program: Option<String>,
     owner_uid: Option<u32>,
+    service: Option<ServiceRoleHint>,
     parent_pid: Option<u32>,
 }
 
@@ -221,6 +249,7 @@ fn build_provenance(rows: Vec<RawProvenance>) -> BTreeMap<(u32, u64), ProcessPro
                 executable: row.executable,
                 program: row.program,
                 owner_uid: row.owner_uid,
+                service: row.service,
                 parent,
             };
             (process.identity(), process)
@@ -315,7 +344,8 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use super::{Collector, cpu_refresh_due, process_snapshot, snapshot_at};
+    use super::{Collector, cpu_refresh_due, process_snapshot, service_hint, snapshot_at};
+    use crate::service_role::{ServiceRole, ServiceRoleHint};
     use crate::snapshot::{MemorySnapshot, ProcessSnapshot};
 
     fn raw_provenance(
@@ -324,12 +354,16 @@ mod tests {
         parent_pid: Option<u32>,
         cmd: &[&str],
     ) -> super::RawProvenance {
+        let program = crate::provenance::program_label(cmd.first().map(OsStr::new));
+        let cmd: Vec<std::ffi::OsString> = cmd.iter().map(std::ffi::OsString::from).collect();
+        let service = service_hint(program.as_deref(), &cmd);
         super::RawProvenance {
             pid,
             start_time_secs,
             executable: None,
-            program: crate::provenance::program_label(cmd.first().map(OsStr::new)),
+            program,
             owner_uid: None,
+            service,
             parent_pid,
         }
     }
@@ -408,6 +442,7 @@ mod tests {
         assert_eq!(process.executable, None);
         assert_eq!(process.owner_uid, None);
         assert_eq!(process.program, None);
+        assert_eq!(process.service, None);
     }
 
     #[test]
@@ -423,6 +458,77 @@ mod tests {
         assert_eq!(provenance[&(11, 101)].program.as_deref(), Some("worker"));
         assert!(!debug.contains("--token"));
         assert!(!debug.contains("hunter2"));
+    }
+
+    #[test]
+    fn recognized_role_and_port_are_retained_without_arguments() {
+        let provenance = super::build_provenance(vec![raw_provenance(
+            11,
+            101,
+            None,
+            &["python3", "-m", "http.server", "3099"],
+        )]);
+        let process = &provenance[&(11, 101)];
+        assert_eq!(
+            process.service,
+            Some(ServiceRoleHint {
+                role: ServiceRole::PythonHttpServer,
+                port_hint: Some(3099),
+            })
+        );
+        let debug = format!("{process:?}");
+        assert!(!debug.contains("http.server"));
+        assert!(!debug.contains("-m"));
+    }
+
+    #[test]
+    fn arguments_beyond_the_inspection_caps_are_never_inspected() {
+        let count_capped = super::build_provenance(vec![raw_provenance(
+            11,
+            101,
+            None,
+            &[
+                "python3",
+                "-m",
+                "a",
+                "b",
+                "c",
+                "d",
+                "e",
+                "f",
+                "g",
+                "http.server",
+                "3099",
+            ],
+        )]);
+        assert_eq!(
+            count_capped[&(11, 101)].service,
+            Some(ServiceRoleHint {
+                role: ServiceRole::Unknown,
+                port_hint: None,
+            })
+        );
+        let long = "x".repeat(511);
+        let byte_capped = super::build_provenance(vec![raw_provenance(
+            11,
+            101,
+            None,
+            &["python3", "-m", long.as_str(), "http.server", "3099"],
+        )]);
+        assert_eq!(
+            byte_capped[&(11, 101)].service,
+            Some(ServiceRoleHint {
+                role: ServiceRole::Unknown,
+                port_hint: None,
+            })
+        );
+        let not_runtime = super::build_provenance(vec![raw_provenance(
+            11,
+            101,
+            None,
+            &["zsh", "-m", "http.server", "3099"],
+        )]);
+        assert_eq!(not_runtime[&(11, 101)].service, None);
     }
 
     #[test]

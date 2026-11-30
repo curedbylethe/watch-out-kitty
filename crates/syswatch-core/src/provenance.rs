@@ -7,10 +7,12 @@
 //! records exit (`history.rs:411`). A zero `start_time_secs` is unique only per
 //! PID and is not stable across PID reuse. Such an identity is insufficient for
 //! advisory findings and eligibility; the process stays in ordinary telemetry.
-//! Full `argv` is not retained in
-//! `ProcessProvenance` or serialized; the collector's system backend owns its
-//! process data. Environment variables are not collected.
+//! A bounded argument prefix is inspected only to classify a service role;
+//! only the closed role and port hint are retained. No argument string, path,
+//! or full command line is retained or serialized; the collector's system
+//! backend owns its process data. Environment variables are not collected.
 
+use crate::service_role::ServiceRoleHint;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -29,6 +31,8 @@ pub struct ProcessProvenance {
     pub program: Option<String>,
     /// Numeric owning user ID on Unix.
     pub owner_uid: Option<u32>,
+    /// Recognized service role from a bounded argument prefix; `None` means not inspected.
+    pub service: Option<ServiceRoleHint>,
     /// Best-effort parent identity or context.
     pub parent: ParentContext,
 }
@@ -124,6 +128,7 @@ mod tests {
             executable: None,
             program: None,
             owner_uid: None,
+            service: None,
             parent: ParentContext::NoParent,
         };
         assert_eq!(process.identity(), (42, 99));

@@ -281,6 +281,7 @@ mod tests {
                         executable: None,
                         program: None,
                         owner_uid: Some(owner_uid),
+                        service: None,
                         parent: ParentContext::NoParent,
                     },
                 )]),

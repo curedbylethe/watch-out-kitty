@@ -194,6 +194,7 @@ mod tests {
             executable: None,
             program: Some("worker".into()),
             owner_uid: owner,
+            service: None,
             parent: ParentContext::NoParent,
         }
     }
