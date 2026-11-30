@@ -188,7 +188,7 @@ pub struct ServiceObserved {
     pub endpoint: EndpointEvidence,
     /// Wall-clock age from this identity's start time, in seconds.
     pub age_secs: u64,
-    /// Retained scans marked as non-interactive shell wrappers.
+    /// Retained scans marked as detached or non-interactive shell wrappers.
     pub detached_scans: u32,
     /// What this scan's terminal metadata said about the identity.
     pub terminal: TerminalEvidence,
