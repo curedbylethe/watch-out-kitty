@@ -216,6 +216,23 @@ under an abandonment finding is dropped in the same suppression pass; memory,
 worker and generation findings are unaffected. The `dev_service` kind is
 advisory only and never action-eligible.
 
+Service evaluation cost was measured on 2026-11-30 on an Apple M1 with
+`cargo run --release -p syswatch-core --example service_bench`. The harness
+builds 1 024 identities in one forest, records 26 scans at the default 5-second
+interval, gives one identity in 32 a `PythonHttpServer` hint and a loopback
+listener on port 3099, warms up once, then times 1 000
+`ServiceDetector::evaluate` calls over the same view. It printed:
+
+```
+scans=26 nodes=1024 services=32 findings_per_eval=32 evaluations=1000 total_us=175902 per_eval_us=175
+```
+
+Timing varies between runs; this is one measured run, not a bound. The figures
+cover evaluation only. They do not measure the macOS listener probe, which is
+bounded by constants (64 candidate identities, one pass per 60 seconds, four
+endpoints per identity), nor process scan collection, history insertion, IPC
+or rendering.
+
 Executable grouping cost was measured on 2026-11-30 on an Apple M1 with
 `cargo run --release -p syswatch-core --example exe_group_bench`. The harness
 builds 1 024 identities in one executable family across three versions, records
