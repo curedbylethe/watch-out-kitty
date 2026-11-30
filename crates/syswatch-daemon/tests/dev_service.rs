@@ -28,11 +28,11 @@ use syswatch_core::{
         SuggestionsSnapshot,
     },
     listener::{BindScope, ListenerEvidence, ListenerObservation},
-    protocol::{PROTOCOL_VERSION, ProtocolError, Request, RequestCommand, Response, encode_line},
     preflight::{
         self, PreflightConclusion, PreflightObservation, PreflightReason, PreflightRequest,
         RequestedAction,
     },
+    protocol::{PROTOCOL_VERSION, ProtocolError, Request, RequestCommand, Response, encode_line},
     provenance::{ParentContext, ProcessProvenance},
     service_role::{ServiceRole, ServiceRoleHint, classify},
     session::{SessionEvidence, TerminalEvidence},

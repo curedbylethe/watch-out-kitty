@@ -5856,11 +5856,14 @@ mod tests {
         #[test]
         fn unknown_role_with_an_observed_endpoint_reports_at_medium() {
             let mut fixture = fixture_at(42, START, NOW_MS);
-            fixture.provenance.get_mut(&fixture.identity).unwrap().service =
-                Some(ServiceRoleHint {
-                    role: ServiceRole::Unknown,
-                    port_hint: None,
-                });
+            fixture
+                .provenance
+                .get_mut(&fixture.identity)
+                .unwrap()
+                .service = Some(ServiceRoleHint {
+                role: ServiceRole::Unknown,
+                port_hint: None,
+            });
             let found = fixture.report();
             assert_eq!(found.confidence, Confidence::Medium);
             assert_eq!(
