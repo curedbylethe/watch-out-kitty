@@ -31,7 +31,7 @@ observations on scan timestamps from bounded history. Evidence carries aggregate
 member and root-child counts, summed resident bytes and summed CPU; summed
 resident bytes are a plain sum, not reclaimable memory. Before the daemon serves
 suggestions, `suppress_overlaps` drops nested tree findings, drops a tree whose
-root or ancestor has an abandonment finding, and drops individual memory
+root or ancestor has an abandonment finding, drops individual memory
 findings under a reported tree, and drops worker findings whose anchor lies in
 a reported tree or under an abandonment finding. The detector runs on
 process-sampling ticks alongside the idle-memory, detached-context, abandonment,
@@ -115,6 +115,7 @@ the socket. The `worker` kind is advisory only and never action-eligible.
 | `crates/syswatch-core/src/update.rs` | Release tag comparison and the one-key dismissal state file |
 | `crates/syswatch-core/examples/snapshot.rs` | One-time snapshot example |
 | `crates/syswatch-core/examples/tree_bench.rs` | Synthetic tree evaluation timing harness |
+| `crates/syswatch-core/examples/exe_group_bench.rs` | Synthetic executable-generation and duplicate-worker timing harness |
 | `crates/syswatch-daemon` | Foreground monitoring daemon |
 | `crates/syswatch-daemon/src/action.rs` | Daemon close handler: preview and guarded confirmation from the latest scan |
 | `crates/syswatch-daemon/src/clock.rs` | Interruptible monotonic clock |
