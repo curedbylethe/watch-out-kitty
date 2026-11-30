@@ -109,6 +109,12 @@ pub enum RejectionReason {
     RoleUnrecognized,
     /// Neither a same-scan supervisor nor session evidence was available.
     FamilyUnresolved,
+    /// No recognized service role and no observed listening endpoint.
+    NoRecognizedServiceRole,
+    /// Wall-clock age is below the configured service minimum.
+    ServiceTooYoung,
+    /// A live, unchanged parent carries a known supervisor label.
+    ServiceSupervised,
 }
 
 /// Outcome of one detector for one observed process.
