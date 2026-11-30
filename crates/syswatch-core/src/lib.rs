@@ -18,6 +18,7 @@ pub mod preflight;
 pub mod protocol;
 pub mod provenance;
 pub mod report;
+pub mod service_role;
 pub mod session;
 pub mod snapshot;
 pub mod tree;
@@ -73,6 +74,10 @@ pub use preflight::{
     PreflightRequest, RequestedAction,
 };
 pub use protocol::UpdateNotice;
+pub use service_role::{
+    MAX_INSPECTED_ARGS, MAX_INSPECTED_BYTES, ServiceRole, ServiceRoleHint, classify,
+    is_known_runtime,
+};
 pub use session::{SessionEvidence, TerminalEvidence};
 pub use snapshot::{AggregateSnapshot, MemorySnapshot, ProcessSnapshot, SystemSnapshot};
 pub use tree::{
