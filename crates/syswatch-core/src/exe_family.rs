@@ -10,9 +10,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 const MAX_BASENAME_BYTES: usize = 64;
+const MAX_VERSION_BYTES: usize = 32;
 const MAX_LINK_HOPS: u8 = 8;
 const RESOLVE_CACHE_CAP: usize = 1024;
 
@@ -35,7 +37,7 @@ impl ExecutableFamily {
     /// Stable grouping key built from basenames only.
     pub fn family_key(&self) -> String {
         match &self.install_key {
-            Some(install) => format!("{install}|{}", self.program_key),
+            Some(install) => format!("{}|{install}|{}", install.len(), self.program_key),
             None => self.program_key.clone(),
         }
     }
@@ -193,7 +195,14 @@ impl ResolveCache {
         } else {
             LinkState::Symlink { hops }
         };
-        let exists = resolved && fs::metadata(&canonical).is_ok();
+        let exists = resolved
+            && match fs::metadata(&canonical) {
+                Ok(_) => true,
+                Err(error) => !matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::NotADirectory
+                ),
+            };
 
         let mut state = self.state.borrow_mut();
         if state.entries.len() >= RESOLVE_CACHE_CAP
@@ -293,7 +302,7 @@ fn capped_basename(name: &OsStr) -> Option<String> {
 
 fn parse_version(segment: &OsStr) -> Option<ExeVersion> {
     let text = segment.to_string_lossy();
-    if text.len() > MAX_BASENAME_BYTES {
+    if text.len() > MAX_VERSION_BYTES {
         return None;
     }
     let mut parts = text.split('.');
@@ -303,9 +312,11 @@ fn parse_version(segment: &OsStr) -> Option<ExeVersion> {
     if parts.next().is_some() {
         return None;
     }
-    let numeric = [major, minor, patch]
-        .iter()
-        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    let numeric = [major, minor, patch].iter().all(|part| {
+        !part.is_empty()
+            && !(part.len() > 1 && part.starts_with('0'))
+            && part.parse::<u64>().is_ok()
+    });
     numeric.then(|| ExeVersion(text.into_owned()))
 }
 
@@ -314,8 +325,8 @@ fn version_index(segments: &[&OsStr], program_key: &str) -> Option<usize> {
     if program_key.is_empty() {
         return None;
     }
-    (1..segments.len().saturating_sub(1)).find(|&index| {
-        segments[index - 1].to_string_lossy() == program_key
+    (1..segments.len().saturating_sub(1)).rfind(|&index| {
+        capped_basename(segments[index - 1]).as_deref() == Some(program_key)
             && parse_version(segments[index]).is_some()
     })
 }
@@ -496,10 +507,48 @@ mod tests {
         let cache = ResolveCache::new();
         let valid = cache.observe(Path::new("/opt/x/2.1.330/x"));
         assert_eq!(valid.family.version, Some(ExeVersion("2.1.330".into())));
-        for segment in ["v2.1.330", "alpha", "2.1", "2.1.330.4", "2.1.330-rc1"] {
+        for segment in [
+            "v2.1.330",
+            "alpha",
+            "2.1",
+            "2.1.330.4",
+            "2.1.330-rc1",
+            "00.1.330",
+            "2.1.99999999999999999999",
+            "2.1.000000000000000000000000000000000",
+        ] {
             let observed = cache.observe(Path::new(&format!("/opt/x/{segment}/x")));
             assert_eq!(observed.family.version, None, "{segment}");
         }
+    }
+
+    #[test]
+    fn nested_program_segments_use_the_closest_version() {
+        let observed = ResolveCache::new().observe(Path::new("/opt/x/2.1.330/x/2.1.331/x"));
+        assert_eq!(observed.family.version, Some(ExeVersion("2.1.331".into())));
+    }
+
+    #[test]
+    fn version_parent_compares_capped_basenames() {
+        let long = "a".repeat(70);
+        let observed = ResolveCache::new().observe(Path::new(&format!("/opt/{long}/1.2.3/{long}")));
+        assert_eq!(observed.family.program_key.len(), MAX_BASENAME_BYTES);
+        assert_eq!(observed.family.version, Some(ExeVersion("1.2.3".into())));
+    }
+
+    #[test]
+    fn family_key_separates_install_and_program_basenames() {
+        let family = |install: &str, program: &str| ExecutableFamily {
+            program_key: program.into(),
+            install_key: Some(install.into()),
+            version: None,
+            role: ExecutableRole::Unknown,
+            link_state: LinkState::Direct,
+        };
+        assert_ne!(
+            family("a", "b|c").family_key(),
+            family("a|b", "c").family_key()
+        );
     }
 
     #[test]
