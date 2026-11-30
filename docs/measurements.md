@@ -112,8 +112,10 @@ least 134 217 728 bytes (128 MiB) of summed resident memory, the aligned tree
 ticks that carry a finite summed CPU sample span at least 120 seconds, at least
 six ticks have such a sample, and summed CPU stays at or below 1.0% on every
 tick. The newest tick with a finite summed CPU sample must be no more than 30
-seconds old. Coverage joins each member's retained observations on scan
-timestamps, from the newest member's first scan to the earliest member exit; the
+seconds old. Tree coverage joins each member's retained observations on scan
+timestamps, from the later of the newest member's first scan and the latest
+observed member parent change, to the earliest member exit; a parent pid that is
+reused keeps the same value, so a reparent hidden by reuse remains a limit; the
 first CPU sample is cold, so one tick can lack CPU and does not extend the span. Summed resident memory is a
 plain sum over members, is not de-duplicated, and is not reclaimable memory.
 Several processes below the 256 MiB individual floor can clear the tree floor
@@ -127,7 +129,9 @@ The `tree` kind is never action-eligible and requests no process control.
 
 The abandonment detector reads parent identity transitions from bounded history
 and the current parent identity from one scan's provenance. It uses the same
-validated forest builder and coverage join as the tree detector.
+validated forest builder and coverage join as the tree detector, but keeps the
+full retained window, because its pre-change ticks corroborate a parent change
+or loss.
 Candidates are reportable roots with no active terminal. The defaults require a
 root at least 3 600 seconds old, at least three retained ticks spanning at least
 120 000 milliseconds, and two observed signals. One signal must be a lifecycle
