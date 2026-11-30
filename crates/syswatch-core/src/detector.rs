@@ -5438,11 +5438,20 @@ mod tests {
         }
 
         fn snapshot(pid: u32, start: u64, parent_pid: Option<u32>) -> ProcessSnapshot {
+            snapshot_with_cpu(pid, start, parent_pid, 0.0)
+        }
+
+        fn snapshot_with_cpu(
+            pid: u32,
+            start: u64,
+            parent_pid: Option<u32>,
+            cpu: f32,
+        ) -> ProcessSnapshot {
             ProcessSnapshot {
                 pid,
                 parent_pid,
                 name: "python3".into(),
-                cpu_usage_percent: 0.0,
+                cpu_usage_percent: cpu,
                 memory_bytes: MEMORY,
                 start_time_secs: start,
             }
@@ -5465,6 +5474,24 @@ mod tests {
                     at,
                     &[
                         snapshot(pid, start, Some(parent)),
+                        snapshot(10, start, None),
+                        snapshot(20, start, None),
+                        snapshot(1, start, None),
+                    ],
+                );
+                history.mark_detached((pid, start), at);
+            }
+            history
+        }
+
+        fn history_with_cpu(stamps: &[u64], pid: u32, start: u64, cpu: f32) -> ProcessHistory {
+            let mut history = ProcessHistory::new();
+            for (index, &at) in stamps.iter().enumerate() {
+                let parent = if index >= 3 { 20 } else { 10 };
+                history.record_scan(
+                    at,
+                    &[
+                        snapshot_with_cpu(pid, start, Some(parent), cpu),
                         snapshot(10, start, None),
                         snapshot(20, start, None),
                         snapshot(1, start, None),
@@ -5830,6 +5857,60 @@ mod tests {
                 fixture.outcome(),
                 EvaluationOutcome::Rejected(RejectionReason::ServiceSupervised)
             );
+        }
+
+        #[test]
+        fn unknown_role_with_an_observed_endpoint_reports_at_medium() {
+            let mut fixture = fixture_at(42, START, NOW_MS);
+            fixture.provenance.get_mut(&fixture.identity).unwrap().service =
+                Some(ServiceRoleHint {
+                    role: ServiceRole::Unknown,
+                    port_hint: None,
+                });
+            let found = fixture.report();
+            assert_eq!(found.confidence, Confidence::Medium);
+            assert_eq!(
+                found.evidence.service.as_ref().unwrap().inferred.role,
+                ServiceRole::Unknown
+            );
+        }
+
+        #[test]
+        fn busy_cpu_does_not_change_confidence() {
+            let mut fixture = fixture_at(42, START, NOW_MS);
+            fixture.history = history_with_cpu(&stamps(NOW_MS), 42, START, 250.0);
+            assert_eq!(
+                fixture.outcome(),
+                EvaluationOutcome::Reported {
+                    confidence: Confidence::High
+                }
+            );
+        }
+
+        #[test]
+        fn unchanged_parent_reports_at_medium() {
+            let mut fixture = fixture_at(42, START, NOW_MS);
+            fixture.history = history_of(&stamps(NOW_MS), 42, START, 10, None);
+            let found = fixture.report();
+            assert_eq!(found.confidence, Confidence::Medium);
+            assert_eq!(
+                found.evidence.service.as_ref().unwrap().observed.parent,
+                ParentSignal::Unchanged
+            );
+        }
+
+        #[test]
+        fn root_owned_service_is_not_reportable() {
+            let mut fixture = fixture_at(42, START, NOW_MS);
+            fixture
+                .provenance
+                .get_mut(&fixture.identity)
+                .unwrap()
+                .owner_uid = Some(0);
+            assert!(matches!(
+                fixture.outcome(),
+                EvaluationOutcome::Rejected(RejectionReason::NotReportable(_))
+            ));
         }
 
         #[test]
