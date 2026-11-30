@@ -86,6 +86,18 @@ Evidence is numeric and categorical only: counts, booleans, a role category and
 an observed span. No peer identity, path, name, session id or version crosses
 the socket. The `worker` kind is advisory only and never action-eligible.
 
+## Development service detector
+
+`ServiceDetector` in `detector.rs` reads a closed role and optional port hint
+from `ProcessProvenance.service`, and a bounded listening endpoint from
+`ProcessProvenance.listeners`. It requires a five-day provisional age floor, at
+least six observations spanning at least 120 seconds, a detached context and no
+active terminal. A live, unchanged parent labelled `launchd`, `systemd` or
+`init` is rejected. No memory or CPU gate applies, and no confidence `low`
+report is emitted. Evidence splits into `observed` and `inferred` groups; no
+name, path, argv, environment data, peer address or socket identity crosses the
+socket. The kind is advisory only and never action-eligible.
+
 ## Module map
 
 | Path | Contents |
@@ -95,8 +107,10 @@ the socket. The `worker` kind is advisory only and never action-eligible.
 | `crates/syswatch-core/src/provenance.rs` | Internal process provenance metadata |
 | `crates/syswatch-core/src/exe_family.rs` | Sanitized executable family, version and role identification |
 | `crates/syswatch-core/src/session.rs` | Collector advisory terminal and session evidence |
+| `crates/syswatch-core/src/service_role.rs` | Closed development-server role classification from a bounded argument prefix |
+| `crates/syswatch-core/src/listener.rs` | Bounded, identity-keyed listening-endpoint observations |
 | `crates/syswatch-core/src/config.rs` | Validated monitoring intervals |
-| `crates/syswatch-core/src/detector.rs` | Advisory idle memory, detached-context, idle-process-tree, idle-abandonment, executable-generation and duplicate-worker detectors |
+| `crates/syswatch-core/src/detector.rs` | Advisory idle memory, detached-context, idle-process-tree, idle-abandonment, executable-generation, duplicate-worker and development-service detectors |
 | `crates/syswatch-core/src/tree.rs` | Validated process forest, subtree traversal, coverage and overlap suppression |
 | `crates/syswatch-core/src/findings.rs` | Advisory findings, evidence, and cached suggestions payload |
 | `crates/syswatch-core/src/advisory.rs` | Read-only report eligibility and attachment verdicts from one scan's evidence |
@@ -111,7 +125,7 @@ the socket. The `worker` kind is advisory only and never action-eligible.
 | `crates/syswatch-core/src/preflight.rs` | Dry-run process-action assessment and preview |
 | `crates/syswatch-core/src/action.rs` | Typed action service; requests one SIGTERM after a fresh allowed preflight |
 | `crates/syswatch-core/src/alerts.rs` | Alert eligibility policy with a fixed cooldown |
-| `crates/syswatch-core/src/protocol.rs` | Protocol version 5: monitoring, dismiss and explain are read-only or non-action requests; close requests are the only action requests |
+| `crates/syswatch-core/src/protocol.rs` | Protocol version 6: monitoring, dismiss and explain are read-only or non-action requests; close requests are the only action requests |
 | `crates/syswatch-core/src/update.rs` | Release tag comparison and the one-key dismissal state file |
 | `crates/syswatch-core/examples/snapshot.rs` | One-time snapshot example |
 | `crates/syswatch-core/examples/tree_bench.rs` | Synthetic tree evaluation timing harness |
