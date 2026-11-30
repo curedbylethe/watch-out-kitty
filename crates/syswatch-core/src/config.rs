@@ -24,7 +24,7 @@ use std::{
 /// [`sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`], and process polling cannot be
 /// more frequent than aggregate polling. The listener interval must be nonzero
 /// and at least as long as the process interval, so a pass fits between scans.
-/// Each of the two polling intervals must also be addable to the current
+/// Each of the three polling intervals must also be addable to the current
 /// [`Instant`]. A scheduler must repeat that checked addition when it creates
 /// deadlines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +49,9 @@ impl MonitoringConfig {
     /// CPU intervals must meet sysinfo's minimum because CPU usage needs two
     /// samples. Process polling must be at least as slow as aggregate polling.
     /// Zero or intervals that cannot be added to the current `Instant` are
-    /// rejected. A scheduler must check deadline additions again when used.
+    /// rejected. The listener interval starts at the larger of its default and
+    /// the process interval, so the invariant holds for slow process polling.
+    /// A scheduler must check deadline additions again when used.
     pub fn new(
         aggregate_interval: Duration,
         process_interval: Duration,
@@ -63,7 +65,7 @@ impl MonitoringConfig {
         Ok(Self {
             aggregate_interval,
             process_interval,
-            listener_interval: Self::DEFAULT_LISTENER_INTERVAL,
+            listener_interval: Self::DEFAULT_LISTENER_INTERVAL.max(process_interval),
         })
     }
 
@@ -163,6 +165,9 @@ fn validate_listener_interval(listener: Duration, process: Duration) -> Result<(
     }
     if listener < process {
         return Err(ConfigError::ListenerIntervalShorterThanProcess);
+    }
+    if Instant::now().checked_add(listener).is_none() {
+        return Err(ConfigError::IntervalTooLarge);
     }
     Ok(())
 }
@@ -334,6 +339,23 @@ mod tests {
         assert_eq!(
             config.with_listener_interval(Duration::from_secs(4)),
             Err(ConfigError::ListenerIntervalShorterThanProcess)
+        );
+    }
+
+    #[test]
+    fn slow_process_interval_lifts_the_default_listener_interval() {
+        let config =
+            MonitoringConfig::new(Duration::from_secs(1), Duration::from_secs(120)).unwrap();
+        assert_eq!(config.listener_interval(), Duration::from_secs(120));
+        assert!(config.listener_interval() >= config.process_interval());
+    }
+
+    #[test]
+    fn listener_interval_builder_rejects_unrepresentable_interval() {
+        let config = MonitoringConfig::default();
+        assert_eq!(
+            config.with_listener_interval(Duration::MAX),
+            Err(ConfigError::IntervalTooLarge)
         );
     }
 }
