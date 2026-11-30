@@ -2168,16 +2168,17 @@ impl Detector for ServiceDetector {
             });
             let supervised = parent.is_some_and(|parent| {
                 parent_changed_at_ms.is_none()
-                    && view
-                        .provenance
-                        .get(&parent)
-                        .and_then(|row| row.program.as_deref())
-                        .is_some_and(|label| {
-                            matches!(
-                                label.to_ascii_lowercase().as_str(),
-                                "launchd" | "systemd" | "init"
-                            )
-                        })
+                    && (parent.0 == 1
+                        || view
+                            .provenance
+                            .get(&parent)
+                            .and_then(|row| row.program.as_deref())
+                            .is_some_and(|label| {
+                                matches!(
+                                    label.to_ascii_lowercase().as_str(),
+                                    "launchd" | "systemd" | "init"
+                                )
+                            }))
             });
             if supervised {
                 records.push(reject(RejectionReason::ServiceSupervised, Some(newest_ms)));
@@ -5809,6 +5810,25 @@ mod tests {
             assert_eq!(
                 short.outcome(),
                 EvaluationOutcome::Rejected(RejectionReason::SpanTooShort)
+            );
+        }
+
+        #[test]
+        fn unreadable_pid_one_program_still_reads_as_supervised() {
+            let mut fixture = fixture_at(42, START, NOW_MS);
+            fixture.history = history_of(&stamps(NOW_MS), 42, START, 1, None);
+            fixture
+                .provenance
+                .get_mut(&fixture.identity)
+                .unwrap()
+                .parent = ParentContext::Resolved {
+                pid: 1,
+                start_time_secs: START,
+            };
+            fixture.provenance.get_mut(&(1, START)).unwrap().program = None;
+            assert_eq!(
+                fixture.outcome(),
+                EvaluationOutcome::Rejected(RejectionReason::ServiceSupervised)
             );
         }
 
