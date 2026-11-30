@@ -13,7 +13,10 @@
 pub const MAX_LISTENER_ENDPOINTS: usize = 4;
 
 /// What a local address says about where a listener accepts connections.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum BindScope {
     /// Loopback address: `127.0.0.0/8` or `::1`.
     Loopback,
