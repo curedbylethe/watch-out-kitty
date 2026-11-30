@@ -570,6 +570,7 @@ fn rejection_reason_text(reason: &RejectionReason) -> String {
         RejectionReason::GenerationNotIdle => "generation not idle".to_owned(),
         RejectionReason::InsufficientHistory => "insufficient history".to_owned(),
         RejectionReason::RedundancyUncorroborated => "redundancy uncorroborated".to_owned(),
+        RejectionReason::GroupPeerReported => "group reported at another peer".to_owned(),
         RejectionReason::MultipleSessions => "multiple sessions".to_owned(),
         RejectionReason::RoleUnrecognized => "role unrecognized".to_owned(),
         RejectionReason::FamilyUnresolved => "family unresolved".to_owned(),
@@ -1456,6 +1457,10 @@ mod tests {
             (
                 RejectionReason::RedundancyUncorroborated,
                 "redundancy uncorroborated",
+            ),
+            (
+                RejectionReason::GroupPeerReported,
+                "group reported at another peer",
             ),
             (RejectionReason::MultipleSessions, "multiple sessions"),
             (RejectionReason::RoleUnrecognized, "role unrecognized"),
