@@ -3575,6 +3575,64 @@ mod tests {
         }
 
         #[test]
+        fn reparented_member_shortens_the_reported_tree() {
+            let members = acceptance_members();
+            let memories = [
+                HOST_BYTES,
+                WORKER_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+                CHILD_BYTES,
+            ];
+            // The shared helper leaves `parent_pid` unset; build scans with real
+            // parent pids so coverage can observe one member being reparented.
+            let build = |reparent: bool| {
+                let mut h = ProcessHistory::new();
+                for (index, &time) in TIMES.iter().enumerate() {
+                    let processes: Vec<_> = members
+                        .iter()
+                        .zip(memories)
+                        .enumerate()
+                        .map(|(member_index, (&identity, bytes))| ProcessSnapshot {
+                            pid: identity.0,
+                            parent_pid: if reparent
+                                && member_index == members.len() - 1
+                                && index >= 4
+                            {
+                                Some(999)
+                            } else {
+                                Some(101)
+                            },
+                            name: "worker".into(),
+                            cpu_usage_percent: 0.1,
+                            memory_bytes: bytes,
+                            start_time_secs: identity.1,
+                        })
+                        .collect();
+                    h.record_scan(time, &processes);
+                }
+                h
+            };
+            let rows = scan(acceptance_rows());
+            let s = session(vec![no_terminal(LAUNCHD), no_terminal(HOST)]);
+
+            let (stable, _) = evaluate(&build(false), &rows, &s);
+            assert_eq!(stable.len(), 1, "{stable:?}");
+
+            let (findings, records) = evaluate(&build(true), &rows, &s);
+            assert!(
+                findings.is_empty() || findings[0].evidence.span_ms < stable[0].evidence.span_ms,
+                "{findings:?}"
+            );
+            assert_eq!(
+                rejection(&records, HOST),
+                Some(&RejectionReason::TreeSpanTooShort)
+            );
+        }
+
+        #[test]
         fn invalid_cpu_sample_does_not_refresh_staleness() {
             let members = acceptance_members();
             let memories = [

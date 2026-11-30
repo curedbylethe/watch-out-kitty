@@ -732,6 +732,33 @@ mod tests {
 
     const COVERAGE_TIMES: [u64; 7] = [0, 1, 24_001, 48_001, 72_001, 96_001, 120_001];
 
+    fn snapshot_with_parent(
+        pid: u32,
+        cpu: f32,
+        memory: u64,
+        parent_pid: Option<u32>,
+    ) -> ProcessSnapshot {
+        ProcessSnapshot {
+            parent_pid,
+            ..snapshot(pid, cpu, memory)
+        }
+    }
+
+    fn record_with_parent(
+        history: &mut ProcessHistory,
+        timestamp_ms: u64,
+        pids: &[u32],
+        cpu: f32,
+        memory: u64,
+        parent_pid: Option<u32>,
+    ) {
+        let processes: Vec<_> = pids
+            .iter()
+            .map(|&pid| snapshot_with_parent(pid, cpu, memory, parent_pid))
+            .collect();
+        history.record_scan(timestamp_ms, &processes);
+    }
+
     fn seven_members() -> Vec<(u32, u64)> {
         (10..=16).map(|pid| (pid, 1)).collect()
     }
@@ -759,6 +786,162 @@ mod tests {
                 .iter()
                 .all(|tick| tick.summed_cpu_percent == Some(3.5))
         );
+    }
+
+    #[test]
+    fn parent_change_inside_the_window_starts_coverage_after_it() {
+        let members = seven_members();
+        let mut history = ProcessHistory::new();
+        for (index, &time) in COVERAGE_TIMES.iter().enumerate() {
+            let processes: Vec<_> = (10..=16)
+                .map(|pid| {
+                    let parent = if pid == 16 && index >= 3 {
+                        Some(2)
+                    } else {
+                        Some(1)
+                    };
+                    snapshot_with_parent(pid, 0.5, 100, parent)
+                })
+                .collect();
+            history.record_scan(time, &processes);
+        }
+
+        let covered = coverage_since_parent_change(&history, &members, 120_001)
+            .expect("coverage after parent change");
+        let times: Vec<_> = covered.ticks.iter().map(|tick| tick.timestamp_ms).collect();
+        assert_eq!(times, vec![48_001, 72_001, 96_001, 120_001]);
+        assert_eq!(covered.span_ms, 120_001 - 48_001);
+    }
+
+    #[test]
+    fn parent_change_at_the_first_tick_leaves_the_rest_of_the_window() {
+        let members = seven_members();
+        let mut history = ProcessHistory::new();
+        for (index, &time) in COVERAGE_TIMES.iter().enumerate() {
+            let parent = if index == 0 { Some(1) } else { Some(2) };
+            record_with_parent(
+                &mut history,
+                time,
+                &[10, 11, 12, 13, 14, 15, 16],
+                0.5,
+                100,
+                parent,
+            );
+        }
+
+        let covered = coverage_since_parent_change(&history, &members, 120_001)
+            .expect("coverage after first change");
+        let times: Vec<_> = covered.ticks.iter().map(|tick| tick.timestamp_ms).collect();
+        assert_eq!(times, vec![1, 24_001, 48_001, 72_001, 96_001, 120_001]);
+    }
+
+    #[test]
+    fn parent_change_before_the_window_is_ignored() {
+        let members = seven_members();
+        // Member 16 joins at 48_001, so the ticks before that are outside the
+        // window and their parent changes must not move its start.
+        let build = |reparent: bool| {
+            let mut history = ProcessHistory::new();
+            for (index, &time) in COVERAGE_TIMES.iter().enumerate() {
+                let parent = if reparent && index == 0 {
+                    Some(1)
+                } else {
+                    Some(2)
+                };
+                let pids: &[u32] = if index < 3 {
+                    &[10, 11, 12, 13, 14, 15]
+                } else {
+                    &[10, 11, 12, 13, 14, 15, 16]
+                };
+                record_with_parent(&mut history, time, pids, 0.5, 100, parent);
+            }
+            history
+        };
+
+        let changed = coverage_since_parent_change(&build(true), &members, 120_001)
+            .expect("coverage with early change");
+        let stable = coverage_since_parent_change(&build(false), &members, 120_001)
+            .expect("stable coverage");
+        assert_eq!(changed.ticks, stable.ticks);
+        assert_eq!(changed.ticks.len(), 4);
+        assert_eq!(changed.span_ms, 120_001 - 48_001);
+    }
+
+    #[test]
+    fn unreadable_parent_does_not_truncate_the_window() {
+        let members = seven_members();
+        let mut history = ProcessHistory::new();
+        for (index, &time) in COVERAGE_TIMES.iter().enumerate() {
+            let processes: Vec<_> = (10..=16)
+                .map(|pid| {
+                    let parent = if pid == 16 && index == 2 {
+                        None
+                    } else {
+                        Some(1)
+                    };
+                    snapshot_with_parent(pid, 0.5, 100, parent)
+                })
+                .collect();
+            history.record_scan(time, &processes);
+        }
+
+        let covered = coverage_since_parent_change(&history, &members, 120_001)
+            .expect("coverage with unreadable parent");
+        let times: Vec<_> = covered.ticks.iter().map(|tick| tick.timestamp_ms).collect();
+        assert_eq!(times, COVERAGE_TIMES.to_vec());
+        assert_eq!(covered.span_ms, 120_001);
+    }
+
+    #[test]
+    fn last_parent_change_binds_the_window() {
+        let members = seven_members();
+        let mut history = ProcessHistory::new();
+        for (index, &time) in COVERAGE_TIMES.iter().enumerate() {
+            let processes: Vec<_> = (10..=16)
+                .map(|pid| {
+                    let parent = if pid == 16 {
+                        match index {
+                            0..=2 => Some(1),
+                            3..=4 => Some(2),
+                            _ => Some(3),
+                        }
+                    } else {
+                        Some(1)
+                    };
+                    snapshot_with_parent(pid, 0.5, 100, parent)
+                })
+                .collect();
+            history.record_scan(time, &processes);
+        }
+
+        let covered = coverage_since_parent_change(&history, &members, 120_001)
+            .expect("coverage after two changes");
+        let times: Vec<_> = covered.ticks.iter().map(|tick| tick.timestamp_ms).collect();
+        assert_eq!(times, vec![96_001, 120_001]);
+        assert_eq!(covered.span_ms, 120_001 - 96_001);
+    }
+
+    #[test]
+    fn retained_coverage_ignores_parent_changes() {
+        let members = seven_members();
+        let mut history = ProcessHistory::new();
+        for (index, &time) in COVERAGE_TIMES.iter().enumerate() {
+            let processes: Vec<_> = (10..=16)
+                .map(|pid| {
+                    let parent = if pid == 16 && index >= 3 {
+                        Some(2)
+                    } else {
+                        Some(1)
+                    };
+                    snapshot_with_parent(pid, 0.5, 100, parent)
+                })
+                .collect();
+            history.record_scan(time, &processes);
+        }
+
+        let covered = coverage(&history, &members, 120_001).expect("retained coverage");
+        assert_eq!(covered.ticks.len(), 7);
+        assert_eq!(covered.span_ms, 120_001);
     }
 
     #[test]
