@@ -229,8 +229,8 @@ pub fn render_inspect(
         let mut lines = vec![
             format!(
                 "  Versions: observed {} while {} was observed in the same scan",
-                generation.older_version.as_deref().unwrap_or("<unknown>"),
-                generation.newer_version.as_deref().unwrap_or("<unknown>"),
+                report::sanitize_field(generation.older_version.as_deref().unwrap_or("<unknown>"), 32),
+                report::sanitize_field(generation.newer_version.as_deref().unwrap_or("<unknown>"), 32),
             ),
             format!(
                 "  Observed versions: {} (recognized: {})",
@@ -1108,6 +1108,37 @@ mod tests {
         assert!(rendered.contains("  samples: 6 samples over 180.0s\n"));
         assert!(rendered.contains("  CPU: summed mean 0.2%, summed max 0.4%, 6 valid samples\n"));
         assert!(rendered.contains("  Memory: summed latest 90.0 MiB, summed max 96.0 MiB\n"));
+    }
+
+    #[test]
+    fn inspect_sanitizes_generation_versions() {
+        let mut found = inspect_finding(
+            42,
+            1_700_000_000,
+            FindingKind::ExecutableGeneration,
+            "pid 42 observed two versions",
+        );
+        found.evidence.generation = Some(GenerationEvidence {
+            older_version: Some("2.1.\u{1b}[31m330".into()),
+            newer_version: Some("2.1.332\n".into()),
+            version_recognized: true,
+            observed_versions: 2,
+            newer_generation_seen: true,
+            executable_missing: false,
+            executable_replaced: false,
+            age_secs: 3_720,
+            idle_ticks: 6,
+        });
+        let rendered = render_inspect(
+            &suggestions(vec![found]),
+            reference(42, 1_700_000_000, FindingKind::ExecutableGeneration),
+            NOW,
+        )
+        .unwrap();
+        assert!(rendered.contains(
+            "  Versions: observed 2.1.\u{fffd}[31m330 while 2.1.332\u{fffd} was observed in the same scan\n"
+        ));
+        assert!(!rendered.contains('\u{1b}'));
     }
 
     #[test]
