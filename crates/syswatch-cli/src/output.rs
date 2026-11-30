@@ -281,15 +281,14 @@ pub fn render_inspect(
     let service = evidence.service.as_ref().map(|service| {
         let observed = &service.observed;
         let endpoint = match observed.endpoint.state {
-            EndpointState::Observed => {
-                let port = observed.endpoint.port.unwrap_or(0);
-                match observed.endpoint.bind {
-                    Some(BindScope::Loopback) => format!("127.0.0.1:{port} (loopback)"),
-                    Some(BindScope::Wildcard) => format!("0.0.0.0:{port} (wildcard)"),
-                    Some(BindScope::Specific) => format!("port {port} (specific address)"),
-                    Some(BindScope::Unknown) | None => format!("port {port} (address unknown)"),
+            EndpointState::Observed => match (observed.endpoint.port, observed.endpoint.bind) {
+                (Some(port), Some(scope)) => {
+                    format!("port {port} ({})", bind_scope_text(scope))
                 }
-            }
+                (Some(port), None) => format!("port {port} (address unknown)"),
+                (None, Some(scope)) => format!("unknown port ({})", bind_scope_text(scope)),
+                (None, None) => "unknown port".to_owned(),
+            },
             EndpointState::Absent => "none observed".to_owned(),
             EndpointState::Unknown => "not probed".to_owned(),
             _ => "not probed".to_owned(),
@@ -362,10 +361,10 @@ pub fn render_inspect(
     if let Some(worker) = worker {
         evidence_lines.push(worker);
     }
+    evidence_lines.extend([samples, cpu, memory]);
     if let Some(service) = service {
         evidence_lines.push(service);
     }
-    evidence_lines.extend([samples, cpu, memory]);
     let evidence_lines = evidence_lines.join("\n");
     let explanation = report::sanitize_line(&finding.explanation, 160);
     let explanation = if explanation.is_empty() {
@@ -591,6 +590,15 @@ fn terminal_text(terminal: TerminalEvidence) -> &'static str {
         TerminalEvidence::Present => "present",
         TerminalEvidence::Absent => "absent",
         TerminalEvidence::Unknown => "unknown",
+    }
+}
+
+fn bind_scope_text(scope: BindScope) -> &'static str {
+    match scope {
+        BindScope::Loopback => "loopback",
+        BindScope::Wildcard => "wildcard",
+        BindScope::Specific => "specific address",
+        BindScope::Unknown => "address unknown",
     }
 }
 
@@ -1343,7 +1351,7 @@ mod tests {
         let inferred = rendered.find("\nInferred from arguments:\n").unwrap();
         assert!(observed < inferred);
         for line in [
-            "  Endpoint: 127.0.0.1:3099 (loopback)",
+            "  Endpoint: port 3099 (loopback)",
             "  Observed age: 42 s",
             "  Age: 432000 s",
             "  Detached: 3 scans",
@@ -1355,6 +1363,11 @@ mod tests {
             assert!(rendered.contains(line), "missing {line:?} in {rendered}");
         }
         let evidence = rendered.split("\n\n").nth(1).unwrap();
+        let inferred_tail = evidence.split("Inferred from arguments:\n").nth(1).unwrap();
+        assert!(
+            inferred_tail == "  Role: python http server\n  Port hint: 3099",
+            "{inferred_tail:?}"
+        );
         for word in ["unused", "abandoned", "forgotten", "safe", "no clients"] {
             assert!(!evidence.contains(word), "{word} in {evidence}");
         }
@@ -1383,7 +1396,7 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert!(rendered.contains("  Endpoint: 0.0.0.0:8080 (wildcard)\n"));
+        assert!(rendered.contains("  Endpoint: port 8080 (wildcard)\n"));
         assert!(rendered.contains("  Role: node dev server\n"));
     }
 
