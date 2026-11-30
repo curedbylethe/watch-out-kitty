@@ -14,6 +14,7 @@ pub mod findings;
 pub mod history;
 #[cfg(unix)]
 pub mod ipc;
+pub mod listener;
 pub mod preflight;
 pub mod protocol;
 pub mod provenance;
@@ -68,6 +69,10 @@ pub use findings::{
 };
 pub use history::{
     ExecutableRecord, HistoryLimits, ProcessHistory, ProcessObservation, ProcessRecord,
+};
+pub use listener::{
+    BindScope, ListenerEvidence, ListenerObservation, ListenerProbe, MAX_LISTENER_ENDPOINTS,
+    SystemListenerProbe, cap_endpoints, classify_addr, classify_v4, classify_v6,
 };
 pub use preflight::{
     PreflightAssessment, PreflightConclusion, PreflightObservation, PreflightReason,
