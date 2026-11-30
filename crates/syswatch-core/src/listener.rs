@@ -285,7 +285,7 @@ mod macos {
     }
 
     fn socket_endpoint(pid: u32, fd: i32) -> Option<ListenerEvidence> {
-        let mut info = vec![0u8; SOCKET_BUFFER_LEN];
+        let mut info = [0u8; SOCKET_BUFFER_LEN];
         let written = unsafe {
             libc::proc_pidfdinfo(
                 pid as c_int,
@@ -295,12 +295,13 @@ mod macos {
                 info.len() as c_int,
             )
         };
-        if written <= 0 {
+        let info = info.get(..usize::try_from(written).ok()?)?;
+        if info.len() < size_of::<SocketFdInfo>() {
             return None;
         }
-        let kind: i32 = unsafe { read_at(&info, offset_of!(SocketFdInfo, psi.kind))? };
-        let ty: i32 = unsafe { read_at(&info, offset_of!(SocketFdInfo, psi.ty))? };
-        let state: i32 = unsafe { read_at(&info, offset_of!(SocketFdInfo, psi.proto.state))? };
+        let kind: i32 = unsafe { read_at(info, offset_of!(SocketFdInfo, psi.kind))? };
+        let ty: i32 = unsafe { read_at(info, offset_of!(SocketFdInfo, psi.ty))? };
+        let state: i32 = unsafe { read_at(info, offset_of!(SocketFdInfo, psi.proto.state))? };
         if kind != SOCKINFO_TCP || ty != libc::SOCK_STREAM || state != TSI_S_LISTEN {
             return None;
         }
