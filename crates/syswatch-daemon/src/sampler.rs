@@ -7,11 +7,11 @@ use syswatch_core::{
     AggregateSnapshot, Collector, DetachedContextDetector, Detector, DetectorConfig,
     DuplicateWorkerDetector, EvaluationView, ExecutableGenerationDetector, IdleAbandonmentDetector,
     IdleMemoryDetector, IdleProcessTreeDetector, ProcessHistory, ProcessSnapshot, ResolveCache,
-    SuggestionsSnapshot, eligibility::monitor_identity, findings,
+    ServiceDetector, SuggestionsSnapshot, eligibility::monitor_identity, findings,
 };
 
 /// Number of detectors in the sampling array; also bounds the explain cache.
-pub(crate) const DETECTOR_COUNT: usize = 6;
+pub(crate) const DETECTOR_COUNT: usize = 7;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessScan {
@@ -139,6 +139,7 @@ impl Sampler for LiveSampler {
                 &IdleAbandonmentDetector,
                 &ExecutableGenerationDetector,
                 &DuplicateWorkerDetector,
+                &ServiceDetector,
             ];
             let mut findings = Vec::new();
             for detector in detectors {
@@ -268,6 +269,11 @@ mod tests {
             scan.evaluations
                 .iter()
                 .any(|record| record.kind == FindingKind::DuplicateWorker)
+        );
+        assert!(
+            scan.evaluations
+                .iter()
+                .any(|record| record.kind == FindingKind::DevService)
         );
         assert_eq!(scan.report.len(), scan.processes.len());
     }

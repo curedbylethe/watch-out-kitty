@@ -95,7 +95,7 @@ class NonblockingRequestTest(unittest.TestCase):
                 line = self.daemon.received_line()
                 if line:
                     break
-        self.assertEqual(line, b'{"version":5,"command":"status"}\n')
+        self.assertEqual(line, b'{"version":6,"command":"status"}\n')
         reply = json.dumps(status_body()).encode() + b"\n"
         self.daemon.conn.setblocking(True)
         self.daemon.conn.sendall(reply)
@@ -153,7 +153,7 @@ class NonblockingRequestTest(unittest.TestCase):
         drive(req, self.daemon, steps=5)
         self.daemon.accept()
         self.daemon.received_line()
-        error = {"kind": "error", "version": 5, "code": "unavailable", "message": "no snapshot yet"}
+        error = {"kind": "error", "version":6, "code": "unavailable", "message": "no snapshot yet"}
         self.daemon.conn.sendall(json.dumps(error).encode() + b"\n")
         result = drive(req, self.daemon, start=10)
         self.assertEqual((result.state, result.error_code), ("warming_up", "unavailable"))

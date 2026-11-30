@@ -14,13 +14,14 @@ use crate::snapshot::{AggregateSnapshot, ProcessSnapshot, SystemSnapshot};
 
 /// Protocol version supported by this module.
 ///
-/// Version 5 adds the `generation` and `worker` finding kinds to the required
-/// finding-kind domain; version 4 added `abandonment`, version 3 added `tree`, and version 2
-/// added `detached`. Adding a kind is a domain change and requires a bump, while
-/// an additive `Option` evidence field alone would not. The wire shapes are
-/// otherwise unchanged. A request naming any other version is rejected with
+/// Version 6 adds the `dev_service` finding kind to the required finding-kind
+/// domain; version 5 added `generation` and `worker`, version 4 added
+/// `abandonment`, version 3 added `tree`, and version 2 added `detached`.
+/// Adding a kind is a domain change and requires a bump, while an additive
+/// `Option` evidence field alone would not. The wire shapes are otherwise
+/// unchanged. A request naming any other version is rejected with
 /// `unsupported_version`, which names both the requested and served version.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Maximum request frame size in bytes.
 pub const MAX_REQUEST_BYTES: usize = 4096;
@@ -462,11 +463,11 @@ mod tests {
         for (command, json) in [
             (
                 RequestCommand::Status,
-                r#"{"version":5,"command":"status"}"#,
+                r#"{"version":6,"command":"status"}"#,
             ),
             (
                 RequestCommand::Processes,
-                r#"{"version":5,"command":"processes"}"#,
+                r#"{"version":6,"command":"processes"}"#,
             ),
         ] {
             let request = Request {
@@ -513,6 +514,7 @@ mod tests {
                 abandonment: None,
                 generation: None,
                 worker: None,
+                service: None,
             },
         }
     }
@@ -527,7 +529,7 @@ mod tests {
 
     #[test]
     fn suggestions_request_round_trips() {
-        let json = r#"{"version":5,"command":"suggestions"}"#;
+        let json = r#"{"version":6,"command":"suggestions"}"#;
         let request = decode_request(json).unwrap();
         assert_eq!(request.command, RequestCommand::Suggestions);
         assert_eq!(encode_line(&request).unwrap(), json);
@@ -539,7 +541,7 @@ mod tests {
         let line = encode_line(&response).unwrap();
         assert_eq!(
             line,
-            r#"{"kind":"suggestions","version":5,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"memory"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200}}}]}"#
+            r#"{"kind":"suggestions","version":6,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"memory"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200}}}]}"#
         );
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), response);
     }
@@ -548,7 +550,7 @@ mod tests {
     fn empty_findings_list_is_not_unavailable() {
         assert_eq!(
             encode_line(&Response::suggestions(Some(&suggestions(vec![])))).unwrap(),
-            r#"{"kind":"suggestions","version":5,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[]}"#
+            r#"{"kind":"suggestions","version":6,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[]}"#
         );
     }
 
@@ -556,7 +558,7 @@ mod tests {
     fn never_evaluated_suggestions_reports_unavailable() {
         assert_eq!(
             encode_line(&Response::suggestions(None)).unwrap(),
-            r#"{"kind":"error","version":5,"code":"unavailable","message":"suggestions are not available until enough process history has been collected"}"#
+            r#"{"kind":"error","version":6,"code":"unavailable","message":"suggestions are not available until enough process history has been collected"}"#
         );
     }
 
@@ -575,10 +577,10 @@ mod tests {
     }
 
     #[test]
-    fn suggestions_are_additive_within_protocol_version_five() {
-        assert_eq!(PROTOCOL_VERSION, 5);
+    fn suggestions_are_additive_within_protocol_version_six() {
+        assert_eq!(PROTOCOL_VERSION, 6);
         assert_eq!(
-            decode_request(r#"{"version":5,"command":"suggestions"}"#)
+            decode_request(r#"{"version":6,"command":"suggestions"}"#)
                 .unwrap()
                 .command,
             RequestCommand::Suggestions
@@ -586,17 +588,17 @@ mod tests {
     }
 
     #[test]
-    fn protocol_five_rejects_an_older_client() {
+    fn protocol_six_rejects_an_older_client() {
         let error = decode_request(r#"{"version":3,"command":"suggestions"}"#).unwrap_err();
         assert_eq!(error.code, ErrorCode::UnsupportedVersion);
-        assert!(error.message.contains('3') && error.message.contains('5'));
+        assert!(error.message.contains('3') && error.message.contains('6'));
     }
 
     #[test]
     fn unknown_command_is_rejected() {
         for command in ["kill", "terminate", "restart", "snapshot"] {
             let error =
-                decode_request(&format!(r#"{{"version":5,"command":"{command}"}}"#)).unwrap_err();
+                decode_request(&format!(r#"{{"version":6,"command":"{command}"}}"#)).unwrap_err();
             assert_eq!(error.code, ErrorCode::UnsupportedCommand);
         }
     }
@@ -625,7 +627,7 @@ mod tests {
             "{",
             "[]",
             "null",
-            r#"{"version":5}"#,
+            r#"{"version":6}"#,
             r#"{"command":"status"}"#,
             "not json",
             "{\"version\":1,\"command\":\"status\"}\n{}",
@@ -645,7 +647,7 @@ mod tests {
     #[test]
     fn unknown_command_message_is_bounded() {
         let error = decode_request(&format!(
-            r#"{{"version":5,"command":"{}"}}"#,
+            r#"{{"version":6,"command":"{}"}}"#,
             "x".repeat(3000)
         ))
         .unwrap_err();
@@ -654,7 +656,7 @@ mod tests {
 
         let command = format!("{}{}", "x".repeat(63), "é".repeat(100));
         let error =
-            decode_request(&format!(r#"{{"version":5,"command":"{command}"}}"#)).unwrap_err();
+            decode_request(&format!(r#"{{"version":6,"command":"{command}"}}"#)).unwrap_err();
         assert_eq!(error.code, ErrorCode::UnsupportedCommand);
     }
 
@@ -675,16 +677,16 @@ mod tests {
             (
                 ProtocolError {
                     code: ErrorCode::UnsupportedVersion,
-                    message: "unsupported protocol version 2; this server speaks 5".into(),
+                    message: "unsupported protocol version 2; this server speaks 6".into(),
                 },
-                r#"{"kind":"error","version":5,"code":"unsupported_version","message":"unsupported protocol version 2; this server speaks 5"}"#,
+                r#"{"kind":"error","version":6,"code":"unsupported_version","message":"unsupported protocol version 2; this server speaks 6"}"#,
             ),
             (
                 ProtocolError {
                     code: ErrorCode::UnsupportedCommand,
                     message: "unsupported command \"kill\"".into(),
                 },
-                r#"{"kind":"error","version":5,"code":"unsupported_command","message":"unsupported command \"kill\""}"#,
+                r#"{"kind":"error","version":6,"code":"unsupported_command","message":"unsupported command \"kill\""}"#,
             ),
             (
                 ProtocolError {
@@ -692,14 +694,14 @@ mod tests {
                     message: "request is not a JSON object with integer version and string command"
                         .into(),
                 },
-                r#"{"kind":"error","version":5,"code":"malformed_request","message":"request is not a JSON object with integer version and string command"}"#,
+                r#"{"kind":"error","version":6,"code":"malformed_request","message":"request is not a JSON object with integer version and string command"}"#,
             ),
             (
                 ProtocolError {
                     code: ErrorCode::Unavailable,
                     message: "process data has not been collected yet".into(),
                 },
-                r#"{"kind":"error","version":5,"code":"unavailable","message":"process data has not been collected yet"}"#,
+                r#"{"kind":"error","version":6,"code":"unavailable","message":"process data has not been collected yet"}"#,
             ),
         ];
         for (error, expected) in cases {
@@ -716,11 +718,11 @@ mod tests {
                     Some(1_700_000_000_100),
                     vec![process("worker", 42), process("kitty", 43)],
                 ),
-                r#"{"kind":"status","version":5,"aggregate":{"timestamp_ms":1700000000123,"cpu_usage_percent":42.5,"cpu_updated_at_ms":1700000000123,"memory":{"total_bytes":17179869184,"used_bytes":8589934592}},"process_count":2,"processes_updated_at_ms":1700000000100,"build_version":"1.2.3"}"#,
+                r#"{"kind":"status","version":6,"aggregate":{"timestamp_ms":1700000000123,"cpu_usage_percent":42.5,"cpu_updated_at_ms":1700000000123,"memory":{"total_bytes":17179869184,"used_bytes":8589934592}},"process_count":2,"processes_updated_at_ms":1700000000100,"build_version":"1.2.3"}"#,
             ),
             (
                 snapshot(None, None, vec![]),
-                r#"{"kind":"status","version":5,"aggregate":{"timestamp_ms":1700000000123,"cpu_usage_percent":0.0,"cpu_updated_at_ms":null,"memory":{"total_bytes":17179869184,"used_bytes":8589934592}},"process_count":null,"processes_updated_at_ms":null,"build_version":"1.2.3"}"#,
+                r#"{"kind":"status","version":6,"aggregate":{"timestamp_ms":1700000000123,"cpu_usage_percent":0.0,"cpu_updated_at_ms":null,"memory":{"total_bytes":17179869184,"used_bytes":8589934592}},"process_count":null,"processes_updated_at_ms":null,"build_version":"1.2.3"}"#,
             ),
         ];
 
@@ -734,7 +736,7 @@ mod tests {
 
     #[test]
     fn status_reply_without_the_new_fields_decodes_with_defaults() {
-        let line = r#"{"kind":"status","version":5,"aggregate":{"timestamp_ms":1700000000123,"cpu_usage_percent":0.0,"cpu_updated_at_ms":null,"memory":{"total_bytes":1,"used_bytes":0}},"process_count":null,"processes_updated_at_ms":null}"#;
+        let line = r#"{"kind":"status","version":6,"aggregate":{"timestamp_ms":1700000000123,"cpu_usage_percent":0.0,"cpu_updated_at_ms":null,"memory":{"total_bytes":1,"used_bytes":0}},"process_count":null,"processes_updated_at_ms":null}"#;
         match serde_json::from_str::<Response>(line).unwrap() {
             Response::Status {
                 build_version,
@@ -770,7 +772,7 @@ mod tests {
             vec![process("worker", 42)],
         );
         let response = Response::processes(&snapshot);
-        let expected = r#"{"kind":"processes","version":5,"observed_at_ms":1700000000123,"processes_updated_at_ms":1700000000100,"processes":[{"pid":42,"parent_pid":1,"name":"worker","cpu_usage_percent":12.5,"memory_bytes":4096,"start_time_secs":1700000000}]}"#;
+        let expected = r#"{"kind":"processes","version":6,"observed_at_ms":1700000000123,"processes_updated_at_ms":1700000000100,"processes":[{"pid":42,"parent_pid":1,"name":"worker","cpu_usage_percent":12.5,"memory_bytes":4096,"start_time_secs":1700000000}]}"#;
         let line = encode_line(&response).unwrap();
         assert_eq!(line, expected);
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), response);
@@ -781,7 +783,7 @@ mod tests {
         let response = Response::processes(&snapshot(None, None, vec![]));
         assert_eq!(
             encode_line(&response).unwrap(),
-            r#"{"kind":"error","version":5,"code":"unavailable","message":"process data has not been collected yet"}"#
+            r#"{"kind":"error","version":6,"code":"unavailable","message":"process data has not been collected yet"}"#
         );
     }
 
@@ -790,7 +792,7 @@ mod tests {
         let response = Response::processes(&snapshot(None, Some(1_700_000_000_100), vec![]));
         assert_eq!(
             encode_line(&response).unwrap(),
-            r#"{"kind":"processes","version":5,"observed_at_ms":1700000000123,"processes_updated_at_ms":1700000000100,"processes":[]}"#
+            r#"{"kind":"processes","version":6,"observed_at_ms":1700000000123,"processes_updated_at_ms":1700000000100,"processes":[]}"#
         );
     }
 
@@ -899,7 +901,7 @@ mod tests {
             (RequestCommand::ClosePreview, "close_preview"),
             (RequestCommand::CloseConfirm, "close_confirm"),
         ] {
-            let json = format!(r#"{{"version":5,"command":"{name}",{finding}}}"#);
+            let json = format!(r#"{{"version":6,"command":"{name}",{finding}}}"#);
             let request = Request {
                 version: PROTOCOL_VERSION,
                 command,
@@ -916,8 +918,8 @@ mod tests {
     fn close_request_without_a_finding_is_malformed() {
         for name in ["close_preview", "close_confirm"] {
             for json in [
-                format!(r#"{{"version":5,"command":"{name}"}}"#),
-                format!(r#"{{"version":5,"command":"{name}","finding":null}}"#),
+                format!(r#"{{"version":6,"command":"{name}"}}"#),
+                format!(r#"{{"version":6,"command":"{name}","finding":null}}"#),
             ] {
                 let error = decode_request(&json).unwrap_err();
                 assert_eq!(error.code, ErrorCode::MalformedRequest, "{json}");
@@ -929,7 +931,7 @@ mod tests {
     #[test]
     fn monitoring_request_with_a_finding_is_malformed() {
         let finding = r#""finding":{"pid":42,"start_time_secs":1700000000,"kind":"cpu"}"#;
-        let json = format!(r#"{{"version":5,"command":"status",{finding}}}"#);
+        let json = format!(r#"{{"version":6,"command":"status",{finding}}}"#);
         assert_eq!(
             decode_request(&json).unwrap_err().code,
             ErrorCode::MalformedRequest
@@ -944,7 +946,7 @@ mod tests {
             decode_request(&version_one).unwrap_err().code,
             ErrorCode::UnsupportedVersion
         );
-        let unknown = format!(r#"{{"version":5,"command":"close_all",{finding}}}"#);
+        let unknown = format!(r#"{{"version":6,"command":"close_all",{finding}}}"#);
         assert_eq!(
             decode_request(&unknown).unwrap_err().code,
             ErrorCode::UnsupportedCommand
@@ -959,14 +961,14 @@ mod tests {
 
         let preview = Response::close_preview(close_assessment(), None);
         let json = encode_line(&preview).unwrap();
-        assert!(json.starts_with(r#"{"kind":"close_preview","version":5,"assessment":{"#));
+        assert!(json.starts_with(r#"{"kind":"close_preview","version":6,"assessment":{"#));
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), preview);
 
         let result = Response::close_result(ActionOutcome::SigtermRequested);
         let json = encode_line(&result).unwrap();
         assert_eq!(
             json,
-            r#"{"kind":"close_result","version":5,"outcome":"sigterm_requested"}"#
+            r#"{"kind":"close_result","version":6,"outcome":"sigterm_requested"}"#
         );
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), result);
 
@@ -1025,7 +1027,7 @@ mod tests {
 
     #[test]
     fn dismiss_request_round_trips_with_a_pinned_wire_string() {
-        let json = r#"{"version":5,"command":"dismiss","finding":{"pid":42,"start_time_secs":5,"kind":"memory"}}"#;
+        let json = r#"{"version":6,"command":"dismiss","finding":{"pid":42,"start_time_secs":5,"kind":"memory"}}"#;
         let request = Request {
             version: PROTOCOL_VERSION,
             command: RequestCommand::Dismiss,
@@ -1040,9 +1042,9 @@ mod tests {
     #[test]
     fn explain_request_round_trips_with_pinned_wire_strings() {
         for (json, start_time_secs) in [
-            (r#"{"version":5,"command":"explain","pid":42}"#, None),
+            (r#"{"version":6,"command":"explain","pid":42}"#, None),
             (
-                r#"{"version":5,"command":"explain","pid":42,"start_time_secs":5}"#,
+                r#"{"version":6,"command":"explain","pid":42,"start_time_secs":5}"#,
                 Some(5),
             ),
         ] {
@@ -1062,21 +1064,21 @@ mod tests {
     fn new_commands_reject_unexpected_payloads() {
         let finding = r#""finding":{"pid":42,"start_time_secs":5,"kind":"memory"}"#;
         let cases = [
-            (r#"{"version":5,"command":"dismiss"}"#, "finding"),
+            (r#"{"version":6,"command":"dismiss"}"#, "finding"),
             (
-                &format!(r#"{{"version":5,"command":"dismiss","pid":42,{finding}}}"#),
+                &format!(r#"{{"version":6,"command":"dismiss","pid":42,{finding}}}"#),
                 "pid",
             ),
-            (r#"{"version":5,"command":"explain"}"#, "pid"),
+            (r#"{"version":6,"command":"explain"}"#, "pid"),
             (
-                &format!(r#"{{"version":5,"command":"explain","pid":42,{finding}}}"#),
+                &format!(r#"{{"version":6,"command":"explain","pid":42,{finding}}}"#),
                 "finding",
             ),
             (
-                r#"{"version":5,"command":"explain","start_time_secs":5}"#,
+                r#"{"version":6,"command":"explain","start_time_secs":5}"#,
                 "pid",
             ),
-            (r#"{"version":5,"command":"status","pid":42}"#, "pid"),
+            (r#"{"version":6,"command":"status","pid":42}"#, "pid"),
         ];
         for (json, expected) in cases {
             let error = decode_request(json).unwrap_err();
@@ -1095,7 +1097,7 @@ mod tests {
         let json = encode_line(&dismissed).unwrap();
         assert_eq!(
             json,
-            r#"{"kind":"dismiss_result","version":5,"dismissed":{"pid":42,"start_time_secs":5,"kind":"memory"}}"#
+            r#"{"kind":"dismiss_result","version":6,"dismissed":{"pid":42,"start_time_secs":5,"kind":"memory"}}"#
         );
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), dismissed);
 
@@ -1103,7 +1105,7 @@ mod tests {
         let json = encode_line(&explained).unwrap();
         assert_eq!(
             json,
-            r#"{"kind":"explain","version":5,"explanation":{"query":{"pid":42,"start_time_secs":5},"resolution":{"kind":"resolved","pid":42,"start_time_secs":5},"report":{"state":"reportable","reasons":[]},"evaluations":[{"kind":"memory","outcome":{"reported":{"confidence":"medium"}}}],"dispositions":[{"kind":"served","reference":"42-5-memory"}]}}"#
+            r#"{"kind":"explain","version":6,"explanation":{"query":{"pid":42,"start_time_secs":5},"resolution":{"kind":"resolved","pid":42,"start_time_secs":5},"report":{"state":"reportable","reasons":[]},"evaluations":[{"kind":"memory","outcome":{"reported":{"confidence":"medium"}}}],"dispositions":[{"kind":"served","reference":"42-5-memory"}]}}"#
         );
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), explained);
     }
@@ -1121,7 +1123,7 @@ mod tests {
         let json = encode_line(&response).unwrap();
         assert_eq!(
             json,
-            r#"{"kind":"suggestions","version":5,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"detached"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200},"detachment":{"run_scans":12,"corroborator":"cpu"}}}]}"#
+            r#"{"kind":"suggestions","version":6,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"detached"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200},"detachment":{"run_scans":12,"corroborator":"cpu"}}}]}"#
         );
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);
     }
@@ -1144,7 +1146,7 @@ mod tests {
         let json = encode_line(&response).unwrap();
         assert_eq!(
             json,
-            r#"{"kind":"suggestions","version":5,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"tree"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200},"tree":{"member_count":7,"root_children":2}}}]}"#
+            r#"{"kind":"suggestions","version":6,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"tree"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200},"tree":{"member_count":7,"root_children":2}}}]}"#
         );
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);
     }
@@ -1169,7 +1171,7 @@ mod tests {
         let json = encode_line(&response).unwrap();
         assert_eq!(
             json,
-            r#"{"kind":"suggestions","version":5,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"generation"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200},"generation":{"older_version":"2.1.330","newer_version":"2.1.332","version_recognized":true,"observed_versions":2,"newer_generation_seen":true,"executable_missing":false,"executable_replaced":false,"age_secs":3600,"idle_ticks":7}}}]}"#
+            r#"{"kind":"suggestions","version":6,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"generation"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200},"generation":{"older_version":"2.1.330","newer_version":"2.1.332","version_recognized":true,"observed_versions":2,"newer_generation_seen":true,"executable_missing":false,"executable_replaced":false,"age_secs":3600,"idle_ticks":7}}}]}"#
         );
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);
     }
@@ -1191,7 +1193,7 @@ mod tests {
         let json = encode_line(&response).unwrap();
         assert_eq!(
             json,
-            r#"{"kind":"suggestions","version":5,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"worker"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200},"worker":{"peer_count":3,"idle_peers":3,"shared_supervisor":true,"shared_session":true,"role":"daemon","observed_span_ms":120000}}}]}"#
+            r#"{"kind":"suggestions","version":6,"evaluated_at_ms":7,"processes_updated_at_ms":6,"findings":[{"id":{"pid":42,"start_time_secs":5,"kind":"worker"},"confidence":"medium","observed_at_ms":6,"explanation":"Observed idle memory use","evidence":{"sample_count":2,"span_ms":4,"cpu":{"max_percent":1.0,"mean_percent":0.5,"valid_samples":2},"memory":{"latest_bytes":100,"max_bytes":200},"worker":{"peer_count":3,"idle_peers":3,"shared_supervisor":true,"shared_session":true,"role":"daemon","observed_span_ms":120000}}}]}"#
         );
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);
     }

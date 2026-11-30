@@ -986,6 +986,7 @@ mod tests {
                 abandonment: None,
                 generation: None,
                 worker: None,
+                service: None,
             },
         }
     }
@@ -1046,6 +1047,7 @@ mod tests {
             abandonment: None,
             generation: None,
             worker: None,
+            service: None,
         };
         let rendered = render_inspect(
             &suggestions(vec![found]),
@@ -1103,6 +1105,7 @@ mod tests {
             abandonment: None,
             generation: None,
             worker: None,
+            service: None,
         };
         let rendered = render_inspect(
             &suggestions(vec![found]),
@@ -1252,6 +1255,7 @@ mod tests {
             }),
             generation: None,
             worker: None,
+            service: None,
         };
         let rendered = render_inspect(
             &suggestions(vec![found]),

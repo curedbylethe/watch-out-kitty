@@ -386,6 +386,7 @@ mod tests {
                 abandonment: None,
                 generation: None,
                 worker: None,
+                service: None,
             },
         }
     }
@@ -488,8 +489,9 @@ mod tests {
             outcome: EvaluationOutcome::Rejected(syswatch_core::RejectionReason::NoHistoryRow),
         };
         // Detector-major order, as the sampler produces it: every memory record
-        // is appended before the detached, tree, abandonment, generation and
-        // worker records. A plain prefix of the cap would keep memory records only.
+        // is appended before the detached, tree, abandonment, generation,
+        // worker and dev_service records. A plain prefix of the cap would keep
+        // memory records only.
         let mut records: Vec<EvaluationRecord> =
             (0..=limit as u32).map(|pid| rejected((pid, 1))).collect();
         records.extend((0..=limit as u32).map(|pid| EvaluationRecord {
@@ -512,6 +514,10 @@ mod tests {
             kind: FindingKind::DuplicateWorker,
             ..rejected((pid, 1))
         }));
+        records.extend((0..=limit as u32).map(|pid| EvaluationRecord {
+            kind: FindingKind::DevService,
+            ..rejected((pid, 1))
+        }));
         let mut latest = LatestSnapshot::default();
         latest.set_processes(scan_with_evaluations(
             vec![process(limit as u32, 1)],
@@ -528,6 +534,9 @@ mod tests {
         }));
         assert!(stored.iter().any(|record| {
             record.identity == ((limit - 1) as u32, 1) && record.kind == FindingKind::Abandoned
+        }));
+        assert!(stored.iter().any(|record| {
+            record.identity == ((limit - 1) as u32, 1) && record.kind == FindingKind::DevService
         }));
         assert!(
             !stored

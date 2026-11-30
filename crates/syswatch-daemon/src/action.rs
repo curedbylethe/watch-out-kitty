@@ -212,6 +212,7 @@ mod tests {
                 abandonment: None,
                 generation: None,
                 worker: None,
+                service: None,
             },
         }
     }
