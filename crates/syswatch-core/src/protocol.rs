@@ -14,8 +14,8 @@ use crate::snapshot::{AggregateSnapshot, ProcessSnapshot, SystemSnapshot};
 
 /// Protocol version supported by this module.
 ///
-/// Version 5 adds the `generation` finding kind to the required finding-kind
-/// domain; version 4 added `abandonment`, version 3 added `tree`, and version 2
+/// Version 5 adds the `generation` and `worker` finding kinds to the required
+/// finding-kind domain; version 4 added `abandonment`, version 3 added `tree`, and version 2
 /// added `detached`. Adding a kind is a domain change and requires a bump, while
 /// an additive `Option` evidence field alone would not. The wire shapes are
 /// otherwise unchanged. A request naming any other version is rejected with
