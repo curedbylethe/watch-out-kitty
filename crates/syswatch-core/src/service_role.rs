@@ -122,11 +122,9 @@ fn port_hint(args: &[&str]) -> Option<u16> {
             if let Some(port) = iter.next().and_then(decimal_port) {
                 return Some(port);
             }
-        } else if let Some(port) = decimal_port(arg) {
-            return Some(port);
         }
     }
-    None
+    args.iter().copied().find_map(decimal_port)
 }
 fn decimal_port(token: &str) -> Option<u16> {
     if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -216,6 +214,17 @@ mod tests {
         assert_eq!(
             hint("deno", &["serve", "--port=8000"]).port_hint,
             Some(8000)
+        );
+    }
+    #[test]
+    fn port_flag_wins_over_an_earlier_numeric_argument() {
+        assert_eq!(
+            hint("node", &["vite", "--workers", "4", "--port", "5173"]).port_hint,
+            Some(5173)
+        );
+        assert_eq!(
+            hint("python3", &["-m", "http.server", "123", "--port=3099"]).port_hint,
+            Some(3099)
         );
     }
     #[test]
