@@ -1031,6 +1031,21 @@ impl Detector for ExecutableGenerationDetector {
         config: &DetectorConfig,
     ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
         let identities: BTreeSet<_> = view.provenance.keys().copied().collect();
+        // A floor below two samples cannot span a min/max pair.
+        if config.min_generation_observations < 2 {
+            return (
+                Vec::new(),
+                identities
+                    .iter()
+                    .map(|&identity| EvaluationRecord {
+                        identity,
+                        kind: self.kind(),
+                        observed_at_ms: None,
+                        outcome: EvaluationOutcome::Rejected(RejectionReason::InsufficientHistory),
+                    })
+                    .collect(),
+            );
+        }
         let mut groups: BTreeMap<(String, u32), GenerationGroup> = BTreeMap::new();
         let mut assessments = BTreeMap::new();
         for &identity in &identities {
@@ -1202,7 +1217,10 @@ impl Detector for ExecutableGenerationDetector {
                         .cpu_usage_percent
                         .map(|cpu| (observation.timestamp_ms, cpu))
                 })
-                .find(|(_, cpu)| !cpu.is_finite() || *cpu > config.max_generation_idle_cpu_percent)
+                .find(|(_, cpu)| {
+                    cpu.partial_cmp(&config.max_generation_idle_cpu_percent)
+                        .is_none_or(|order| order.is_gt())
+                })
                 .map(|(at, _)| at);
             if let Some(at) = busy_at {
                 records.push(reject(RejectionReason::GenerationNotIdle, Some(at)));
@@ -1420,6 +1438,27 @@ impl Detector for DuplicateWorkerDetector {
         type GroupKey = (String, WorkerRole, u32, WorkerSupervisor);
 
         let identities: BTreeSet<_> = view.provenance.keys().copied().collect();
+        let invalid_floor = if config.min_worker_observations < 2 {
+            Some(RejectionReason::InsufficientHistory)
+        } else if config.min_idle_worker_peers == 0 {
+            Some(RejectionReason::RedundancyUncorroborated)
+        } else {
+            None
+        };
+        if let Some(reason) = invalid_floor {
+            return (
+                Vec::new(),
+                identities
+                    .iter()
+                    .map(|&identity| EvaluationRecord {
+                        identity,
+                        kind: self.kind(),
+                        observed_at_ms: None,
+                        outcome: EvaluationOutcome::Rejected(reason.clone()),
+                    })
+                    .collect(),
+            );
+        }
         let mut groups: BTreeMap<GroupKey, Vec<WorkerCandidate>> = BTreeMap::new();
         let mut rejections: BTreeMap<(u32, u64), (Option<u64>, RejectionReason)> = BTreeMap::new();
 
@@ -1526,7 +1565,10 @@ impl Detector for DuplicateWorkerDetector {
                         .cpu_usage_percent
                         .map(|cpu| (observation.timestamp_ms, cpu))
                 })
-                .find(|(_, cpu)| !cpu.is_finite() || *cpu > config.max_worker_idle_cpu_percent)
+                .find(|(_, cpu)| {
+                    cpu.partial_cmp(&config.max_worker_idle_cpu_percent)
+                        .is_none_or(|order| order.is_gt())
+                })
                 .map(|(at, _)| at);
             let mut idle = false;
             let mut idle_span_ms = 0;
@@ -4277,6 +4319,38 @@ mod tests {
             (h, rows, session(&members))
         }
 
+        #[test]
+        fn degenerate_floors_reject_without_panicking() {
+            let (h, rows, s) = fixture();
+            let view = EvaluationView {
+                history: &h,
+                provenance: &rows,
+                session: &s,
+                monitor: None,
+                now_ms: NOW_MS,
+            };
+            for min_generation_observations in [0, 1] {
+                let config = DetectorConfig {
+                    min_generation_observations,
+                    ..Default::default()
+                };
+                let (findings, records) = ExecutableGenerationDetector.evaluate(&view, &config);
+                assert!(findings.is_empty());
+                assert!(!records.is_empty());
+                assert!(records.iter().all(|record| matches!(
+                    record.outcome,
+                    EvaluationOutcome::Rejected(RejectionReason::InsufficientHistory)
+                )));
+            }
+
+            let config = DetectorConfig {
+                max_generation_idle_cpu_percent: f32::NAN,
+                ..Default::default()
+            };
+            let (findings, _) = ExecutableGenerationDetector.evaluate(&view, &config);
+            assert!(findings.is_empty(), "{findings:?}");
+        }
+
         fn rejection(
             records: &[EvaluationRecord],
             identity: (u32, u64),
@@ -4645,6 +4719,41 @@ mod tests {
                 rows(&MEMBERS, &[501; 3], parent_of(SUPERVISOR)),
                 sessions(&MEMBERS, &[Some(1); 3], &[Some(0); 3]),
             )
+        }
+
+        #[test]
+        fn degenerate_floors_reject_without_panicking() {
+            let (h, rows, s) = fixture();
+            let view = EvaluationView {
+                history: &h,
+                provenance: &rows,
+                session: &s,
+                monitor: None,
+                now_ms: NOW_MS,
+            };
+            let cases = [
+                DetectorConfig {
+                    min_worker_observations: 0,
+                    ..Default::default()
+                },
+                DetectorConfig {
+                    min_worker_observations: 1,
+                    ..Default::default()
+                },
+                DetectorConfig {
+                    min_idle_worker_peers: 0,
+                    ..Default::default()
+                },
+                DetectorConfig {
+                    max_worker_idle_cpu_percent: f32::NAN,
+                    ..Default::default()
+                },
+            ];
+            for config in cases {
+                let (findings, records) = DuplicateWorkerDetector.evaluate(&view, &config);
+                assert!(findings.is_empty(), "{findings:?}");
+                assert_eq!(records.len(), MEMBERS.len());
+            }
         }
 
         #[test]
