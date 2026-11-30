@@ -20,8 +20,10 @@ key, then by PID and start time.
 
 The collector retains best-effort process provenance keyed by process identity:
 executable path, capped file name of `argv[0]`, numeric owner UID, and parent
-identity. Only the capped `argv[0]` file name is copied into provenance; full
-arguments are not exposed or serialized through snapshots or IPC. Environment
+identity. A bounded argument prefix (at most 8 arguments and 512 bytes) is
+inspected during collection only to classify a closed service role; only that
+role and an optional port hint are retained. No argument string, path or full
+command line is exposed or serialized through snapshots or IPC. Environment
 variables are not collected. Provenance is not part of `ProcessSnapshot` or the
 `processes` response. The daemon keeps each scan's provenance with that scan's
 processes, and preflight reads both from one scan. Provenance never crosses the
@@ -326,7 +328,7 @@ applies the signal to whichever process holds the PID when the signal is sent;
 macOS has no `pidfd`, so identity-safe signalling is not atomic. Prohibited:
 SIGKILL, escalation, retry, force, sudo, bulk actions, and advisor-triggered
 actions. The preflight performs no lookup of its own. The close requests carry its
-typed result over the socket; the protocol is at version 5.
+typed result over the socket; the protocol is at version 6.
 
 The daemon runs preflight itself, on its latest cached scan, which supplies the
 processes, provenance, and monitor identity together. A separate read-only
