@@ -258,10 +258,8 @@ fn bounded_resolve(path: &Path) -> (PathBuf, u8, bool, bool) {
                         }
                     }
                     Err(error) => {
-                        exists = !matches!(
-                            error.kind(),
-                            ErrorKind::NotFound | ErrorKind::NotADirectory
-                        );
+                        exists =
+                            !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
                     }
                 }
             }
@@ -276,10 +274,7 @@ fn bounded_resolve(path: &Path) -> (PathBuf, u8, bool, bool) {
 fn path_exists(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
         Ok(_) => true,
-        Err(error) => !matches!(
-            error.kind(),
-            ErrorKind::NotFound | ErrorKind::NotADirectory
-        ),
+        Err(error) => !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
     }
 }
 
@@ -678,7 +673,6 @@ mod tests {
         assert_eq!(relative.family.link_state, LinkState::Unresolved);
         assert!(relative.missing);
     }
-
 
     #[test]
     fn resolve_cache_is_bounded_and_clear_discards_entries() {

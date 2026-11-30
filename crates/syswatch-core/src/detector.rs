@@ -1704,8 +1704,7 @@ impl Detector for DuplicateWorkerDetector {
                 role: *role,
                 observed_span_ms: anchor.idle_span_ms,
             });
-            let confidence =
-                capped_confidence(complete_history, anchor.confidence_capped);
+            let confidence = capped_confidence(complete_history, anchor.confidence_capped);
             findings.push(AdvisoryFinding {
                 id: FindingId {
                     pid: anchor.identity.0,
