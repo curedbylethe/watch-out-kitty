@@ -61,7 +61,8 @@ impl SessionEvidence {
 }
 
 /// What the collected fields say about a controlling terminal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TerminalEvidence {
     /// A controlling terminal device was reported.
     Present,

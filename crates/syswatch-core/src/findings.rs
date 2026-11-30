@@ -4,6 +4,9 @@
 //! process is safe or safe to terminate.
 
 use crate::history::ProcessRecord;
+use crate::listener::BindScope;
+use crate::service_role::ServiceRole;
+use crate::session::TerminalEvidence;
 
 /// Machine-readable evidence retained for an advisory finding.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -31,6 +34,9 @@ pub struct FindingEvidence {
     /// Worker evidence, only for a `DuplicateWorker` finding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker: Option<WorkerEvidence>,
+    /// Service evidence, only for a `DevService` finding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceEvidence>,
 }
 
 /// Aggregate evidence of a stable idle subtree.
@@ -161,6 +167,86 @@ pub enum WorkerRole {
     Unknown,
 }
 
+/// Observed and inferred evidence for a development service.
+///
+/// The observed group holds what history and the current scan recorded. The
+/// inferred group holds only a closed role category and an optional port hint.
+/// Neither group carries a name, path, argv, environment data, peer address,
+/// socket identity, session id or connection detail.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ServiceEvidence {
+    /// Evidence read from retained history and the current scan.
+    pub observed: ServiceObserved,
+    /// Closed classification from a bounded argument prefix.
+    pub inferred: ServiceInferred,
+}
+
+/// Evidence observed for a development service.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ServiceObserved {
+    /// Bounded listening-endpoint observation.
+    pub endpoint: EndpointEvidence,
+    /// Wall-clock age from this identity's start time, in seconds.
+    pub age_secs: u64,
+    /// Retained scans marked as non-interactive shell wrappers.
+    pub detached_scans: u32,
+    /// What this scan's terminal metadata said about the identity.
+    pub terminal: TerminalEvidence,
+    /// Parent lifecycle signal read from retained history.
+    pub parent: ParentSignal,
+}
+
+/// One bounded listening-endpoint observation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EndpointEvidence {
+    /// Whether an endpoint was observed, read as absent, or unreadable.
+    pub state: EndpointState,
+    /// Observed local TCP port, when an endpoint was observed.
+    pub port: Option<u16>,
+    /// Observed bind scope, when an endpoint was observed. Bind scope is
+    /// context, not a security verdict.
+    pub bind: Option<BindScope>,
+    /// Age of the endpoint observation in seconds, when one was observed.
+    pub observed_age_secs: Option<u64>,
+}
+
+/// Three-state result of the bounded listener probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointState {
+    /// An endpoint was observed.
+    Observed,
+    /// The process was read and had no listening endpoint.
+    Absent,
+    /// The probe never ran or could not read the process.
+    Unknown,
+}
+
+/// Parent lifecycle signal from retained history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum ParentSignal {
+    /// The resolved parent was live and unchanged across retained history.
+    Unchanged,
+    /// The resolved parent identity changed.
+    Changed,
+    /// The previous parent identity is no longer present.
+    Lost,
+    /// No same-scan parent identity could establish the parent lifecycle.
+    Unknown,
+}
+
+/// Closed role and port hint inferred from a bounded argument prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ServiceInferred {
+    /// Recognized service role, or `Unknown` when only an endpoint was observed.
+    pub role: ServiceRole,
+    /// Port hint from the inspected argument prefix, when recognized.
+    pub port_hint: Option<u16>,
+}
+
 /// Evidence of a sustained detached context.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DetachmentEvidence {
@@ -257,6 +343,7 @@ impl FindingEvidence {
             abandonment: None,
             generation: None,
             worker: None,
+            service: None,
         }
     }
 }
@@ -286,6 +373,9 @@ pub enum FindingKind {
     /// Comparable background processes that appear redundant under shared supervision.
     #[serde(rename = "worker")]
     DuplicateWorker,
+    /// Recognized development server in a detached, unwatched context.
+    #[serde(rename = "dev_service")]
+    DevService,
 }
 
 impl FindingKind {
@@ -335,6 +425,18 @@ impl std::fmt::Display for FindingKind {
             Self::Abandoned => "abandonment",
             Self::ExecutableGeneration => "generation",
             Self::DuplicateWorker => "worker",
+            Self::DevService => "dev_service",
+        })
+    }
+}
+
+impl std::fmt::Display for ParentSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unchanged => "unchanged",
+            Self::Changed => "changed",
+            Self::Lost => "lost",
+            Self::Unknown => "unknown",
         })
     }
 }
@@ -414,10 +516,14 @@ pub fn sort(findings: &mut [AdvisoryFinding]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, FindingEvidence,
-        FindingId, FindingKind, GenerationEvidence, WorkerEvidence, WorkerRole, sort,
+        AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, EndpointEvidence,
+        EndpointState, FindingEvidence, FindingId, FindingKind, GenerationEvidence, ParentSignal,
+        ServiceEvidence, ServiceInferred, ServiceObserved, WorkerEvidence, WorkerRole, sort,
     };
     use crate::history::{HistoryLimits, ProcessHistory};
+    use crate::listener::BindScope;
+    use crate::service_role::ServiceRole;
+    use crate::session::TerminalEvidence;
     use crate::snapshot::ProcessSnapshot;
 
     fn process(pid: u32, start_time_secs: u64, cpu: f32, memory: u64) -> ProcessSnapshot {
@@ -472,6 +578,7 @@ mod tests {
                 abandonment: None,
                 generation: None,
                 worker: None,
+                service: None,
             },
         }
     }
@@ -625,6 +732,7 @@ mod tests {
         assert!(!FindingKind::Abandoned.action_eligible());
         assert!(!FindingKind::ExecutableGeneration.action_eligible());
         assert!(!FindingKind::DuplicateWorker.action_eligible());
+        assert!(!FindingKind::DevService.action_eligible());
     }
 
     #[test]
@@ -737,6 +845,7 @@ mod tests {
             FindingKind::Abandoned,
             FindingKind::ExecutableGeneration,
             FindingKind::DuplicateWorker,
+            FindingKind::DevService,
         ] {
             let wire = serde_json::to_string(&kind).unwrap();
             assert_eq!(kind.to_string(), wire.trim_matches('"'));
@@ -783,6 +892,7 @@ mod tests {
             FindingKind::Abandoned,
             FindingKind::ExecutableGeneration,
             FindingKind::DuplicateWorker,
+            FindingKind::DevService,
         ] {
             assert_eq!(
                 serde_json::from_str::<FindingKind>(&serde_json::to_string(&kind).unwrap())
@@ -1003,6 +1113,72 @@ mod tests {
         };
         assert_eq!(id.reference(), "42-1700000000-generation");
         assert_eq!(FindingKind::ExecutableGeneration.to_string(), "generation");
+    }
+
+    #[test]
+    fn dev_service_kind_and_evidence_use_stable_wire_names() {
+        assert_eq!(FindingKind::DevService.to_string(), "dev_service");
+        assert_eq!(
+            serde_json::to_string(&FindingKind::DevService).unwrap(),
+            "\"dev_service\""
+        );
+        assert_eq!(
+            serde_json::from_str::<FindingKind>("\"dev_service\"").unwrap(),
+            FindingKind::DevService
+        );
+        assert!(!FindingKind::DevService.action_eligible());
+        let id = FindingId {
+            pid: 42,
+            start_time_secs: 1_700_000_000,
+            kind: FindingKind::DevService,
+        };
+        assert_eq!(id.reference(), "42-1700000000-dev_service");
+
+        let mut found = finding(42, 1_700_000_000, FindingKind::DevService, 10);
+        assert!(
+            !serde_json::to_string(&found)
+                .unwrap()
+                .contains("\"service\":{")
+        );
+        found.evidence.service = Some(ServiceEvidence {
+            observed: ServiceObserved {
+                endpoint: EndpointEvidence {
+                    state: EndpointState::Observed,
+                    port: Some(3099),
+                    bind: Some(BindScope::Loopback),
+                    observed_age_secs: Some(432_000),
+                },
+                age_secs: 432_000,
+                detached_scans: 7,
+                terminal: TerminalEvidence::Absent,
+                parent: ParentSignal::Changed,
+            },
+            inferred: ServiceInferred {
+                role: ServiceRole::PythonHttpServer,
+                port_hint: Some(3099),
+            },
+        });
+        let serialized = serde_json::to_string(&found).unwrap();
+        assert_eq!(
+            serialized,
+            r#"{"id":{"pid":42,"start_time_secs":1700000000,"kind":"dev_service"},"confidence":"medium","observed_at_ms":10,"explanation":"pid 42 (worker) used CPU continuously over the retained window","evidence":{"sample_count":0,"span_ms":0,"cpu":null,"memory":null,"service":{"observed":{"endpoint":{"state":"observed","port":3099,"bind":"loopback","observed_age_secs":432000},"age_secs":432000,"detached_scans":7,"terminal":"absent","parent":"changed"},"inferred":{"role":"python_http_server","port_hint":3099}}}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<AdvisoryFinding>(&serialized).unwrap(),
+            found
+        );
+        let block = serialized.split("\"service\":").nth(1).unwrap();
+        for forbidden in [
+            "/usr/bin/",
+            "svc-agent",
+            "--flag",
+            "peer",
+            "inode",
+            "session_id",
+            "argv",
+        ] {
+            assert!(!block.contains(forbidden), "{forbidden} leaked");
+        }
     }
 
     #[test]
