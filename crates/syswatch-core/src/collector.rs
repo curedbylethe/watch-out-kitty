@@ -158,9 +158,8 @@ impl Collector {
         for (identity, provenance) in &mut self.provenance {
             provenance.listeners = self.listener_observations.get(identity).cloned();
         }
-        let identities: BTreeSet<_> = self.provenance.keys().copied().collect();
         self.listener_observations
-            .retain(|identity, _| identities.contains(identity));
+            .retain(|identity, _| self.provenance.contains_key(identity));
     }
 
     /// Probes the bounded candidate set and replaces the retained observations.

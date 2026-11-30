@@ -2262,25 +2262,19 @@ impl Detector for ServiceDetector {
                 },
             });
             let role = hint.map_or(ServiceRole::Unknown, |hint| hint.role);
-            let terminal_phrase = if terminal == TerminalEvidence::Absent {
-                "with no terminal"
-            } else {
-                "with terminal unknown"
-            };
             let explanation = if endpoint_observed {
                 format!(
-                    "ran a {} server for {} s while detached {} and a {} parent; listening on {}:{}; review this service",
+                    "ran a {} server for {} s while detached with no terminal and a {} parent; listening on {}:{}; review this service",
                     role,
                     age_secs,
-                    terminal_phrase,
                     parent_signal,
                     bind.map_or("unknown", bind_scope_label),
                     port.expect("observed endpoint has a port"),
                 )
             } else {
                 format!(
-                    "ran a {} server for {} s while detached {} and a {} parent; no listening endpoint observed; review this service",
-                    role, age_secs, terminal_phrase, parent_signal,
+                    "ran a {} server for {} s while detached with no terminal and a {} parent; no listening endpoint observed; review this service",
+                    role, age_secs, parent_signal,
                 )
             };
             findings.push(AdvisoryFinding {
