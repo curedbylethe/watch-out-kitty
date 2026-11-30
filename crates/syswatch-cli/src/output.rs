@@ -229,8 +229,14 @@ pub fn render_inspect(
         let mut lines = vec![
             format!(
                 "  Versions: observed {} while {} was observed in the same scan",
-                report::sanitize_field(generation.older_version.as_deref().unwrap_or("<unknown>"), 32),
-                report::sanitize_field(generation.newer_version.as_deref().unwrap_or("<unknown>"), 32),
+                report::sanitize_field(
+                    generation.older_version.as_deref().unwrap_or("<unknown>"),
+                    32
+                ),
+                report::sanitize_field(
+                    generation.newer_version.as_deref().unwrap_or("<unknown>"),
+                    32
+                ),
             ),
             format!(
                 "  Observed versions: {} (recognized: {})",
