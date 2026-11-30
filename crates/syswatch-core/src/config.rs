@@ -1,12 +1,14 @@
 //! Validated polling intervals for a local desktop monitor.
 //!
-//! [`MonitoringConfig`] defaults to aggregate polling every second and
-//! process polling every five seconds. This 5x ratio keeps full process scans
-//! less frequent than aggregate CPU and memory reads. Construction rejects
-//! zero intervals, intervals below sysinfo's CPU sampling minimum, process
-//! polling more frequent than aggregate polling, and intervals that cannot be
-//! added to [`Instant::now`]. A scheduler must still use `checked_add` when it
-//! creates each deadline because representability can change over time.
+//! [`MonitoringConfig`] defaults to aggregate polling every second, process
+//! polling every five seconds, and listener probing every sixty seconds. The
+//! 5x ratio keeps full process scans less frequent than aggregate CPU and
+//! memory reads. Construction rejects zero intervals, intervals below sysinfo's
+//! CPU sampling minimum, process polling more frequent than aggregate polling,
+//! and intervals that cannot be added to [`Instant::now`]. The listener interval
+//! is nonzero and no shorter than the process interval. A scheduler must still
+//! use `checked_add` when it creates each deadline because representability can
+//! change over time.
 
 use std::{
     error::Error,
@@ -14,19 +16,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Validated aggregate and process polling intervals.
+/// Validated aggregate, process, and listener polling intervals.
 ///
-/// Defaults poll aggregate CPU and memory every second and processes every
-/// five seconds. The 5x ratio limits full process scans while keeping process
-/// data reasonably fresh. Both intervals must be nonzero and at least
+/// Defaults poll aggregate CPU and memory every second, processes every
+/// five seconds, and listening endpoints every sixty seconds. Aggregate and
+/// process intervals must be nonzero and at least
 /// [`sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`], and process polling cannot be
-/// more frequent than aggregate polling. Each interval must also be addable
-/// to the current [`Instant`]. A future scheduler must repeat that checked
-/// addition when it creates deadlines.
+/// more frequent than aggregate polling. The listener interval must be nonzero
+/// and at least as long as the process interval, so a pass fits between scans.
+/// Each of the two polling intervals must also be addable to the current
+/// [`Instant`]. A scheduler must repeat that checked addition when it creates
+/// deadlines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonitoringConfig {
     aggregate_interval: Duration,
     process_interval: Duration,
+    listener_interval: Duration,
 }
 
 impl MonitoringConfig {
@@ -35,6 +40,9 @@ impl MonitoringConfig {
 
     /// Default process polling interval: five seconds, five times the aggregate interval.
     pub const DEFAULT_PROCESS_INTERVAL: Duration = Duration::from_secs(5);
+
+    /// Default listener probe interval: sixty seconds.
+    pub const DEFAULT_LISTENER_INTERVAL: Duration = Duration::from_secs(60);
 
     /// Creates configuration after validating both polling intervals.
     ///
@@ -55,7 +63,20 @@ impl MonitoringConfig {
         Ok(Self {
             aggregate_interval,
             process_interval,
+            listener_interval: Self::DEFAULT_LISTENER_INTERVAL,
         })
+    }
+
+    /// Sets a validated listener probe interval.
+    ///
+    /// The interval must be nonzero and no shorter than the process interval.
+    pub fn with_listener_interval(
+        mut self,
+        listener_interval: Duration,
+    ) -> Result<Self, ConfigError> {
+        validate_listener_interval(listener_interval, self.process_interval)?;
+        self.listener_interval = listener_interval;
+        Ok(self)
     }
 
     /// Returns the aggregate CPU and memory polling interval.
@@ -66,6 +87,11 @@ impl MonitoringConfig {
     /// Returns the process polling interval.
     pub fn process_interval(&self) -> Duration {
         self.process_interval
+    }
+
+    /// Returns the listener probe interval.
+    pub fn listener_interval(&self) -> Duration {
+        self.listener_interval
     }
 }
 
@@ -92,6 +118,10 @@ pub enum ConfigError {
     ProcessBelowCpuMinimum(Duration),
     /// Process polling would run more often than aggregate polling.
     ProcessIntervalShorterThanAggregate,
+    /// Listener probe interval is zero.
+    ZeroListenerInterval,
+    /// Listener probe would run more often than process polling.
+    ListenerIntervalShorterThanProcess,
     /// An interval cannot be added to the current [`Instant`].
     IntervalTooLarge,
 }
@@ -113,6 +143,11 @@ impl fmt::Display for ConfigError {
                 formatter,
                 "process interval must not be shorter than aggregate interval"
             ),
+            Self::ZeroListenerInterval => write!(formatter, "listener interval must not be zero"),
+            Self::ListenerIntervalShorterThanProcess => write!(
+                formatter,
+                "listener interval must not be shorter than process interval"
+            ),
             Self::IntervalTooLarge => {
                 write!(formatter, "interval cannot be added to the current instant")
             }
@@ -121,6 +156,16 @@ impl fmt::Display for ConfigError {
 }
 
 impl Error for ConfigError {}
+
+fn validate_listener_interval(listener: Duration, process: Duration) -> Result<(), ConfigError> {
+    if listener.is_zero() {
+        return Err(ConfigError::ZeroListenerInterval);
+    }
+    if listener < process {
+        return Err(ConfigError::ListenerIntervalShorterThanProcess);
+    }
+    Ok(())
+}
 
 fn validate_intervals(
     aggregate: Duration,
@@ -154,7 +199,7 @@ fn validate_intervals(
 mod tests {
     use std::time::Duration;
 
-    use super::{ConfigError, MonitoringConfig, validate_intervals};
+    use super::{ConfigError, MonitoringConfig, validate_intervals, validate_listener_interval};
 
     const CPU_MINIMUM: Duration = Duration::from_millis(200);
 
@@ -257,5 +302,38 @@ mod tests {
 
         assert_eq!(config.aggregate_interval(), aggregate);
         assert_eq!(config.process_interval(), process);
+    }
+
+    #[test]
+    fn default_listener_interval_is_sixty_seconds() {
+        let config = MonitoringConfig::default();
+        assert_eq!(config.listener_interval(), Duration::from_secs(60));
+        assert!(config.listener_interval() >= config.process_interval());
+    }
+
+    #[test]
+    fn listener_interval_builder_accepts_nonzero_intervals_at_least_process_interval() {
+        let config = MonitoringConfig::new(Duration::from_secs(1), Duration::from_secs(5))
+            .unwrap()
+            .with_listener_interval(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(config.listener_interval(), Duration::from_secs(5));
+        assert_eq!(
+            validate_listener_interval(Duration::from_secs(5), Duration::from_secs(5)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn listener_interval_builder_rejects_zero_and_shorter_intervals() {
+        let config = MonitoringConfig::new(Duration::from_secs(1), Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            config.with_listener_interval(Duration::ZERO),
+            Err(ConfigError::ZeroListenerInterval)
+        );
+        assert_eq!(
+            config.with_listener_interval(Duration::from_secs(4)),
+            Err(ConfigError::ListenerIntervalShorterThanProcess)
+        );
     }
 }
