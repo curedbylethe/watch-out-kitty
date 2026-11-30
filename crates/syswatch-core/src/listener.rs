@@ -306,12 +306,12 @@ mod macos {
             return None;
         }
         let port_offset = offset_of!(SocketFdInfo, psi.proto.ini.lport);
-        let port_bytes: [u8; 2] = unsafe { read_at(&info, port_offset)? };
+        let port_bytes: [u8; 2] = unsafe { read_at(info, port_offset)? };
         let port = u16::from_be_bytes(port_bytes);
         if port == 0 {
             return None;
         }
-        let family: i32 = unsafe { read_at(&info, offset_of!(SocketFdInfo, psi.family))? };
+        let family: i32 = unsafe { read_at(info, offset_of!(SocketFdInfo, psi.family))? };
         // An IPv4 address sits in the trailing four bytes of `in4in6_addr`.
         let address_offset = offset_of!(SocketFdInfo, psi.proto.ini.laddr);
         let bind = if family == libc::AF_INET {
