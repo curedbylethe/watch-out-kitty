@@ -719,6 +719,9 @@ pub struct ProcessObservation {
     /// Whether this scan's attachment verdict was a non-interactive shell
     /// wrapper. Set by [`ProcessHistory::mark_non_interactive_wrapper`].
     pub non_interactive_wrapper: bool,
+    /// Whether this scan's attachment verdict was detached or a non-interactive
+    /// wrapper. Set by [`ProcessHistory::mark_detached`].
+    pub detached: bool,
 }
 
 /// Retention limits for process history.
@@ -891,6 +894,7 @@ impl ProcessHistory {
                         cpu_usage_percent: None,
                         memory_bytes: process.memory_bytes,
                         non_interactive_wrapper: false,
+                        detached: false,
                     });
                     created_this_scan.insert(identity);
                     entry.insert(ProcessRecord {
@@ -935,6 +939,7 @@ impl ProcessHistory {
                             .then_some(process.cpu_usage_percent),
                         memory_bytes: process.memory_bytes,
                         non_interactive_wrapper: false,
+                        detached: false,
                     });
                 }
             }
@@ -1050,6 +1055,20 @@ impl ProcessHistory {
                 .find(|observation| observation.timestamp_ms == timestamp_ms)
         }) {
             observation.non_interactive_wrapper = true;
+        }
+    }
+
+    /// Marks the identity's observation at `timestamp_ms` as a scan whose
+    /// attachment verdict was detached or a non-interactive wrapper.
+    pub fn mark_detached(&mut self, identity: (u32, u64), timestamp_ms: u64) {
+        if let Some(observation) = self.records.get_mut(&identity).and_then(|record| {
+            record
+                .observations
+                .iter_mut()
+                .rev()
+                .find(|observation| observation.timestamp_ms == timestamp_ms)
+        }) {
+            observation.detached = true;
         }
     }
 

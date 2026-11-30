@@ -115,6 +115,12 @@ impl Sampler for LiveSampler {
                 self.history
                     .mark_non_interactive_wrapper(*identity, observed_at_ms);
             }
+            if matches!(
+                assessment.attachment.verdict,
+                AttachmentVerdict::Detached | AttachmentVerdict::NonInteractiveWrapper
+            ) {
+                self.history.mark_detached(*identity, observed_at_ms);
+            }
         }
         let mut evaluations = Vec::new();
         let mut suggestions = None;
