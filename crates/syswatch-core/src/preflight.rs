@@ -299,6 +299,7 @@ mod tests {
             program: program.map(str::to_string),
             owner_uid,
             service: None,
+            listeners: None,
             parent,
         }
     }

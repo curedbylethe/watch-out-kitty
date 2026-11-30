@@ -612,6 +612,7 @@ mod tests {
             program: Some(program.into()),
             owner_uid: owner,
             service: None,
+            listeners: None,
             parent,
         }
     }

@@ -282,6 +282,7 @@ mod tests {
                         program: None,
                         owner_uid: Some(owner_uid),
                         service: None,
+                        listeners: None,
                         parent: ParentContext::NoParent,
                     },
                 )]),

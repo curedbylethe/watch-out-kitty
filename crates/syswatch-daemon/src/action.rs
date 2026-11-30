@@ -235,6 +235,7 @@ mod tests {
             program: Some("worker".into()),
             owner_uid,
             service: None,
+            listeners: None,
             parent: ParentContext::NoParent,
         }
     }

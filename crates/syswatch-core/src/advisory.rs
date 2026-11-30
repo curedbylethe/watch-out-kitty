@@ -379,6 +379,7 @@ mod tests {
             program: program.map(str::to_owned),
             owner_uid,
             service: None,
+            listeners: None,
             parent,
         }
     }

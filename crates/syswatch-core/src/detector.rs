@@ -2181,6 +2181,7 @@ mod tests {
             program: Some(program.into()),
             owner_uid: owner,
             service: None,
+            listeners: None,
             parent,
         }
     }
@@ -3100,6 +3101,7 @@ mod tests {
                 program: Some(program.into()),
                 owner_uid: Some(owner_uid),
                 service: None,
+                listeners: None,
                 parent,
             }
         }
@@ -4268,6 +4270,7 @@ mod tests {
                 program: Some("claude".into()),
                 owner_uid: Some(501),
                 service: None,
+                listeners: None,
                 parent: ParentContext::NoParent,
             }
         }

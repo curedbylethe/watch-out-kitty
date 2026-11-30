@@ -11,6 +11,8 @@
 //! only the closed role and port hint are retained. No argument string, path,
 //! or full command line is retained or serialized; the collector's system
 //! backend owns its process data. Environment variables are not collected.
+//! Listening endpoints are advisory observations from a bounded identity-keyed
+//! probe: port and bind scope only, never a connection, peer, or path.
 
 use crate::service_role::ServiceRoleHint;
 use std::ffi::OsStr;
@@ -33,6 +35,10 @@ pub struct ProcessProvenance {
     pub owner_uid: Option<u32>,
     /// Recognized service role from a bounded argument prefix; `None` means not inspected.
     pub service: Option<ServiceRoleHint>,
+    /// Observed listening endpoints from a bounded, identity-keyed probe.
+    /// `None` means never probed or unreadable; empty endpoints means read and
+    /// no listener. Never serialized.
+    pub listeners: Option<crate::listener::ListenerObservation>,
     /// Best-effort parent identity or context.
     pub parent: ParentContext,
 }
@@ -129,6 +135,7 @@ mod tests {
             program: None,
             owner_uid: None,
             service: None,
+            listeners: None,
             parent: ParentContext::NoParent,
         };
         assert_eq!(process.identity(), (42, 99));

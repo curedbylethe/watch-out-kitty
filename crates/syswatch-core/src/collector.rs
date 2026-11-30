@@ -9,12 +9,17 @@ use sysinfo::{MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, Sys
 
 use crate::eligibility::walk_ancestry;
 use crate::history::HistoryLimits;
+use crate::listener::{ListenerObservation, ListenerProbe, SystemListenerProbe, cap_endpoints};
 use crate::provenance::{ParentContext, ProcessProvenance};
 use crate::service_role::{
-    MAX_INSPECTED_ARGS, MAX_INSPECTED_BYTES, ServiceRoleHint, classify, is_known_runtime,
+    MAX_INSPECTED_ARGS, MAX_INSPECTED_BYTES, ServiceRole, ServiceRoleHint, classify,
+    is_known_runtime,
 };
 use crate::session::{SessionEvidence, collect_session_evidence};
 use crate::snapshot::{AggregateSnapshot, MemorySnapshot, ProcessSnapshot, SystemSnapshot};
+
+/// At most this many candidate identities are probed in one listener pass.
+pub const MAX_LISTENER_CANDIDATES: usize = 64;
 
 /// Stateful collector for aggregate CPU and physical-memory usage.
 pub struct Collector {
@@ -26,6 +31,8 @@ pub struct Collector {
     cached_processes: Vec<ProcessSnapshot>,
     provenance: BTreeMap<(u32, u64), ProcessProvenance>,
     session_evidence: BTreeMap<(u32, u64), SessionEvidence>,
+    probe: Box<dyn ListenerProbe>,
+    listener_observations: BTreeMap<(u32, u64), ListenerObservation>,
     #[cfg(test)]
     process_refresh_calls: usize,
 }
@@ -42,6 +49,8 @@ impl Collector {
             cached_processes: Vec::new(),
             provenance: BTreeMap::new(),
             session_evidence: BTreeMap::new(),
+            probe: Box::new(SystemListenerProbe),
+            listener_observations: BTreeMap::new(),
             #[cfg(test)]
             process_refresh_calls: 0,
         })
@@ -131,13 +140,54 @@ impl Collector {
                 )
             })
             .unzip();
+        self.apply_process_rows(processes, provenance_rows);
+        &self.cached_processes
+    }
+
+    fn apply_process_rows(&mut self, processes: Vec<ProcessSnapshot>, rows: Vec<RawProvenance>) {
         self.cached_processes = processes;
-        self.provenance = build_provenance(provenance_rows);
+        self.provenance = build_provenance(rows);
         let limit = HistoryLimits::default().max_processes;
         self.session_evidence =
             collect_session_evidence(session_identities(&self.provenance, limit), limit);
+        self.attach_listeners();
         self.last_processes_updated_ms = Some(timestamp_ms());
-        &self.cached_processes
+    }
+
+    fn attach_listeners(&mut self) {
+        for (identity, provenance) in &mut self.provenance {
+            provenance.listeners = self.listener_observations.get(identity).cloned();
+        }
+        let identities: BTreeSet<_> = self.provenance.keys().copied().collect();
+        self.listener_observations
+            .retain(|identity, _| identities.contains(identity));
+    }
+
+    /// Probes the bounded candidate set and replaces the retained observations.
+    ///
+    /// Candidates come from the latest scan's provenance. A probe that cannot
+    /// read a process stores nothing, leaving that identity unobserved.
+    pub fn refresh_listeners(&mut self) {
+        let candidates = listener_candidates(&self.provenance);
+        let observed_at_ms = timestamp_ms();
+        let mut observations = BTreeMap::new();
+        for identity in candidates {
+            if let Some(endpoints) = self.probe.probe(identity) {
+                observations.insert(
+                    identity,
+                    ListenerObservation {
+                        observed_at_ms,
+                        endpoints: cap_endpoints(endpoints),
+                    },
+                );
+            }
+        }
+        self.listener_observations = observations;
+    }
+
+    #[cfg(test)]
+    fn set_probe(&mut self, probe: Box<dyn ListenerProbe>) {
+        self.probe = probe;
     }
 
     /// Returns the latest process observations without refreshing them.
@@ -250,10 +300,25 @@ fn build_provenance(rows: Vec<RawProvenance>) -> BTreeMap<(u32, u64), ProcessPro
                 program: row.program,
                 owner_uid: row.owner_uid,
                 service: row.service,
+                listeners: None,
                 parent,
             };
             (process.identity(), process)
         })
+        .collect()
+}
+
+/// Chooses identities with a recognized service role, capped at
+/// [`MAX_LISTENER_CANDIDATES`]. An `Unknown` role is not a candidate.
+fn listener_candidates(provenance: &BTreeMap<(u32, u64), ProcessProvenance>) -> Vec<(u32, u64)> {
+    provenance
+        .iter()
+        .filter(|(_, row)| {
+            row.service
+                .is_some_and(|hint| hint.role != ServiceRole::Unknown)
+        })
+        .take(MAX_LISTENER_CANDIDATES)
+        .map(|(identity, _)| *identity)
         .collect()
 }
 
@@ -340,6 +405,7 @@ mod tests {
     #[cfg(unix)]
     use std::process::Command;
     use std::{
+        collections::BTreeMap,
         ffi::OsStr,
         time::{Duration, Instant},
     };
@@ -901,5 +967,171 @@ mod tests {
                 .and_then(std::path::Path::file_name),
             Some(OsStr::new("sleep"))
         );
+    }
+
+    struct FakeListenerProbe {
+        calls: std::rc::Rc<std::cell::RefCell<Vec<(u32, u64)>>>,
+        replies: BTreeMap<(u32, u64), Option<Vec<crate::listener::ListenerEvidence>>>,
+    }
+
+    impl FakeListenerProbe {
+        fn with_replies(
+            replies: BTreeMap<(u32, u64), Option<Vec<crate::listener::ListenerEvidence>>>,
+        ) -> Self {
+            Self {
+                calls: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+                replies,
+            }
+        }
+    }
+
+    impl crate::listener::ListenerProbe for FakeListenerProbe {
+        fn probe(&self, identity: (u32, u64)) -> Option<Vec<crate::listener::ListenerEvidence>> {
+            self.calls.borrow_mut().push(identity);
+            self.replies
+                .get(&identity)
+                .cloned()
+                .unwrap_or(Some(Vec::new()))
+        }
+    }
+
+    fn endpoint(port: u16) -> crate::listener::ListenerEvidence {
+        crate::listener::ListenerEvidence {
+            port,
+            bind: crate::listener::BindScope::Loopback,
+        }
+    }
+
+    #[test]
+    fn listener_observations_attach_only_to_candidates_in_the_scan() {
+        let mut collector = Collector::new().unwrap();
+        let replies = BTreeMap::from([
+            ((10, 100), Some(vec![endpoint(3099)])),
+            ((11, 101), Some(vec![endpoint(8080)])),
+        ]);
+        collector.set_probe(Box::new(FakeListenerProbe::with_replies(replies)));
+        let rows = || {
+            vec![
+                raw_provenance(10, 100, None, &["python3", "-m", "http.server", "3099"]),
+                raw_provenance(11, 101, None, &["python3", "-m", "http.server", "8080"]),
+            ]
+        };
+        collector.apply_process_rows(Vec::new(), rows());
+        assert!(collector.provenance[&(10, 100)].listeners.is_none());
+
+        collector.refresh_listeners();
+        collector.apply_process_rows(Vec::new(), rows());
+        assert_eq!(
+            collector.provenance[&(10, 100)]
+                .listeners
+                .as_ref()
+                .unwrap()
+                .endpoints,
+            vec![endpoint(3099)]
+        );
+        assert_eq!(
+            collector.provenance[&(11, 101)]
+                .listeners
+                .as_ref()
+                .unwrap()
+                .endpoints,
+            vec![endpoint(8080)]
+        );
+    }
+
+    #[test]
+    fn listener_observations_are_pruned_when_an_identity_leaves_the_scan() {
+        let mut collector = Collector::new().unwrap();
+        let replies = BTreeMap::from([
+            ((10, 100), Some(vec![endpoint(3099)])),
+            ((11, 101), Some(vec![endpoint(8080)])),
+        ]);
+        collector.set_probe(Box::new(FakeListenerProbe::with_replies(replies)));
+        let tenant = raw_provenance(10, 100, None, &["python3", "-m", "http.server", "3099"]);
+        let other = raw_provenance(11, 101, None, &["python3", "-m", "http.server", "8080"]);
+        collector.apply_process_rows(Vec::new(), vec![tenant, other]);
+        collector.refresh_listeners();
+        collector.apply_process_rows(
+            Vec::new(),
+            vec![raw_provenance(
+                10,
+                100,
+                None,
+                &["python3", "-m", "http.server", "3099"],
+            )],
+        );
+        assert!(collector.provenance[&(10, 100)].listeners.is_some());
+        assert!(!collector.provenance.contains_key(&(11, 101)));
+
+        collector.apply_process_rows(
+            Vec::new(),
+            vec![
+                raw_provenance(10, 100, None, &["python3", "-m", "http.server", "3099"]),
+                raw_provenance(11, 101, None, &["python3", "-m", "http.server", "8080"]),
+            ],
+        );
+        assert!(collector.provenance[&(11, 101)].listeners.is_none());
+    }
+
+    #[test]
+    fn unreadable_and_empty_probes_stay_distinguishable() {
+        let mut collector = Collector::new().unwrap();
+        let replies = BTreeMap::from([((10, 100), None), ((11, 101), Some(Vec::new()))]);
+        collector.set_probe(Box::new(FakeListenerProbe::with_replies(replies)));
+        collector.apply_process_rows(
+            Vec::new(),
+            vec![
+                raw_provenance(10, 100, None, &["python3", "-m", "http.server", "3099"]),
+                raw_provenance(11, 101, None, &["python3", "-m", "http.server", "8080"]),
+            ],
+        );
+        collector.refresh_listeners();
+        collector.apply_process_rows(
+            Vec::new(),
+            vec![
+                raw_provenance(10, 100, None, &["python3", "-m", "http.server", "3099"]),
+                raw_provenance(11, 101, None, &["python3", "-m", "http.server", "8080"]),
+            ],
+        );
+        assert!(collector.provenance[&(10, 100)].listeners.is_none());
+        assert_eq!(
+            collector.provenance[&(11, 101)]
+                .listeners
+                .as_ref()
+                .unwrap()
+                .endpoints,
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn unknown_role_and_no_role_are_never_probed() {
+        let mut collector = Collector::new().unwrap();
+        let probe = Box::new(FakeListenerProbe::with_replies(BTreeMap::new()));
+        let calls = std::rc::Rc::clone(&probe.calls);
+        collector.set_probe(probe);
+        collector.apply_process_rows(
+            Vec::new(),
+            vec![
+                raw_provenance(10, 100, None, &["python3", "script.py"]),
+                raw_provenance(11, 101, None, &["worker"]),
+            ],
+        );
+        collector.refresh_listeners();
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn listener_pass_is_capped_at_sixty_four_identities() {
+        let mut collector = Collector::new().unwrap();
+        let probe = Box::new(FakeListenerProbe::with_replies(BTreeMap::new()));
+        let calls = std::rc::Rc::clone(&probe.calls);
+        collector.set_probe(probe);
+        let rows = (1..=65)
+            .map(|pid| raw_provenance(pid, 100, None, &["python3", "-m", "http.server", "3099"]))
+            .collect();
+        collector.apply_process_rows(Vec::new(), rows);
+        collector.refresh_listeners();
+        assert_eq!(calls.borrow().len(), super::MAX_LISTENER_CANDIDATES);
     }
 }
