@@ -1022,7 +1022,9 @@ fn dismissal_hides_the_reference_but_keeps_the_raw_finding() {
 fn service_inside_a_reported_tree_is_dropped_and_outside_reports() {
     let mut inside = Fixture::positive();
     inside.memory = 64 * 1024 * 1024;
-    inside.rebuild(&stamps(NOW_MS), CLAUDE_PID, Some(3));
+    // The reparent must land early enough that the tree window still spans the
+    // 120 s floor: coverage now starts at the latest member parent change.
+    inside.rebuild(&stamps(NOW_MS), CLAUDE_PID, Some(1));
     let (findings, _) = inside.evaluate();
     assert!(
         findings
