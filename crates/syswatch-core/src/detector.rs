@@ -14,11 +14,14 @@ use crate::evaluation::{
 use crate::exe_family::{ExeVersion, ExecutableRole};
 use crate::findings::{
     self, AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, CpuActivity,
-    DetachmentCorroborator, DetachmentEvidence, FindingEvidence, FindingId, FindingKind,
-    GenerationEvidence, MemoryActivity, TreeEvidence, WorkerEvidence, WorkerRole,
+    DetachmentCorroborator, DetachmentEvidence, EndpointEvidence, EndpointState, FindingEvidence,
+    FindingId, FindingKind, GenerationEvidence, MemoryActivity, ParentSignal, ServiceEvidence,
+    ServiceInferred, ServiceObserved, TreeEvidence, WorkerEvidence, WorkerRole,
 };
 use crate::history::{ProcessHistory, ProcessRecord};
+use crate::listener::BindScope;
 use crate::provenance::{ParentContext, ProcessProvenance};
+use crate::service_role::ServiceRole;
 use crate::session::{SessionEvidence, TerminalEvidence};
 use crate::tree;
 
@@ -78,6 +81,14 @@ pub const DEFAULT_MIN_WORKER_OBSERVATIONS: usize = 6;
 pub const DEFAULT_MIN_WORKER_SPAN_MS: u64 = 120_000;
 /// Provisional: maximum age of the newest supporting observation, in milliseconds.
 pub const DEFAULT_MAX_WORKER_STALENESS_MS: u64 = 30_000;
+/// Provisional: minimum wall-clock age of a development service, in seconds.
+pub const DEFAULT_MIN_SERVICE_AGE_SECS: u64 = 86_400;
+/// Provisional: minimum count of valid observations of a development service.
+pub const DEFAULT_MIN_SERVICE_OBSERVATIONS: usize = 6;
+/// Provisional: minimum span of valid service observations, in milliseconds.
+pub const DEFAULT_MIN_SERVICE_SPAN_MS: u64 = 120_000;
+/// Provisional: maximum age of the newest supporting service observation, in milliseconds.
+pub const DEFAULT_MAX_SERVICE_STALENESS_MS: u64 = 30_000;
 
 /// Thresholds for history-only candidate evaluation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -138,6 +149,14 @@ pub struct DetectorConfig {
     pub min_worker_span_ms: u64,
     /// Provisional: maximum age of the newest supporting observation, in milliseconds.
     pub max_worker_staleness_ms: u64,
+    /// Provisional: minimum wall-clock age of a development service, in seconds.
+    pub min_service_age_secs: u64,
+    /// Provisional: minimum count of valid observations of a development service.
+    pub min_service_observations: usize,
+    /// Provisional: minimum span of valid service observations, in milliseconds.
+    pub min_service_span_ms: u64,
+    /// Provisional: maximum age of the newest supporting service observation, in milliseconds.
+    pub max_service_staleness_ms: u64,
 }
 impl Default for DetectorConfig {
     fn default() -> Self {
@@ -170,6 +189,10 @@ impl Default for DetectorConfig {
             min_worker_observations: DEFAULT_MIN_WORKER_OBSERVATIONS,
             min_worker_span_ms: DEFAULT_MIN_WORKER_SPAN_MS,
             max_worker_staleness_ms: DEFAULT_MAX_WORKER_STALENESS_MS,
+            min_service_age_secs: DEFAULT_MIN_SERVICE_AGE_SECS,
+            min_service_observations: DEFAULT_MIN_SERVICE_OBSERVATIONS,
+            min_service_span_ms: DEFAULT_MIN_SERVICE_SPAN_MS,
+            max_service_staleness_ms: DEFAULT_MAX_SERVICE_STALENESS_MS,
         }
     }
 }
@@ -618,6 +641,7 @@ impl Detector for IdleProcessTreeDetector {
                     abandonment: None,
                     generation: None,
                     worker: None,
+                    service: None,
                 },
             });
             records.push(EvaluationRecord {
@@ -1986,6 +2010,287 @@ impl Detector for DetachedContextDetector {
                     run.span_ms / 1000,
                     signal,
                 ),
+                evidence,
+            });
+            records.push(EvaluationRecord {
+                identity,
+                kind: self.kind(),
+                observed_at_ms: Some(newest_ms),
+                outcome: EvaluationOutcome::Reported { confidence },
+            });
+        }
+
+        findings::sort(&mut findings);
+        records.sort_by_key(|record| (record.identity, record.kind));
+        (findings, records)
+    }
+}
+
+/// Wire label for an observed bind scope. Scope is context, not a verdict.
+fn bind_scope_label(scope: BindScope) -> &'static str {
+    match scope {
+        BindScope::Loopback => "loopback",
+        BindScope::Wildcard => "wildcard",
+        BindScope::Specific => "specific",
+        BindScope::Unknown => "unknown",
+    }
+}
+
+/// Evaluates recognized development servers left in a detached context.
+///
+/// No memory or CPU gate applies: a small, busy service is still a candidate.
+pub struct ServiceDetector;
+
+impl Detector for ServiceDetector {
+    fn kind(&self) -> FindingKind {
+        FindingKind::DevService
+    }
+
+    fn evaluate(
+        &self,
+        view: &EvaluationView<'_>,
+        config: &DetectorConfig,
+    ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+        let identities: BTreeSet<_> = view
+            .history
+            .iter()
+            .map(ProcessRecord::identity)
+            .chain(view.provenance.keys().copied())
+            .collect();
+        let mut findings = Vec::new();
+        let mut records = Vec::with_capacity(identities.len());
+
+        for identity in identities {
+            let reject = |reason: RejectionReason, at: Option<u64>| EvaluationRecord {
+                identity,
+                kind: self.kind(),
+                observed_at_ms: at,
+                outcome: EvaluationOutcome::Rejected(reason),
+            };
+            if identity.1 == 0 {
+                records.push(reject(RejectionReason::UnverifiableIdentity, None));
+                continue;
+            }
+            let Some(record) = view.history.get(identity) else {
+                records.push(reject(RejectionReason::NoHistoryRow, None));
+                continue;
+            };
+            let observed_at_ms = record
+                .observations()
+                .iter()
+                .filter(|observation| observation.timestamp_ms <= view.now_ms)
+                .map(|observation| observation.timestamp_ms)
+                .max();
+            if record.disappeared_at_ms.is_some() {
+                records.push(reject(RejectionReason::Disappeared, observed_at_ms));
+                continue;
+            }
+            let Some(newest_ms) = observed_at_ms else {
+                records.push(reject(RejectionReason::MissingOrFutureObservation, None));
+                continue;
+            };
+            if view.now_ms.saturating_sub(record.last_seen_ms) > config.max_service_staleness_ms
+                || view.now_ms.saturating_sub(newest_ms) > config.max_service_staleness_ms
+            {
+                records.push(reject(RejectionReason::StaleObservation, Some(newest_ms)));
+                continue;
+            }
+
+            let row = view.provenance.get(&identity);
+            let hint = row.and_then(|row| row.service);
+            let listener = row.and_then(|row| row.listeners.as_ref());
+            let (state, port, bind, observed_age_secs) = match listener {
+                Some(observation) if !observation.endpoints.is_empty() => {
+                    let endpoint = observation
+                        .endpoints
+                        .iter()
+                        .min()
+                        .expect("endpoints checked");
+                    (
+                        EndpointState::Observed,
+                        Some(endpoint.port),
+                        Some(endpoint.bind),
+                        Some(view.now_ms.saturating_sub(observation.observed_at_ms) / 1_000),
+                    )
+                }
+                Some(_) => (EndpointState::Absent, None, None, None),
+                None => (EndpointState::Unknown, None, None, None),
+            };
+            let endpoint_observed = state == EndpointState::Observed;
+            let role_recognized = hint.is_some_and(|hint| hint.role != ServiceRole::Unknown);
+            if !role_recognized && !endpoint_observed {
+                records.push(reject(
+                    RejectionReason::NoRecognizedServiceRole,
+                    Some(newest_ms),
+                ));
+                continue;
+            }
+
+            let age_secs = (view.now_ms / 1_000).saturating_sub(identity.1);
+            if age_secs < config.min_service_age_secs {
+                records.push(reject(RejectionReason::ServiceTooYoung, Some(newest_ms)));
+                continue;
+            }
+
+            let report = advisory::assess(identity, view.provenance, view.session, view.monitor);
+            let terminal = report.attachment.terminal;
+            // Name the active terminal rather than the weaker attachment verdict.
+            let active = view.session.get(&identity).is_some_and(|session| {
+                session.terminal() == TerminalEvidence::Present
+                    && session
+                        .tpgid
+                        .zip(session.pgrp)
+                        .is_some_and(|(tpgid, pgrp)| tpgid == pgrp)
+            });
+            if active {
+                records.push(reject(RejectionReason::ActiveContext, Some(newest_ms)));
+                continue;
+            }
+            let detached = matches!(
+                report.attachment.verdict,
+                AttachmentVerdict::Detached | AttachmentVerdict::NonInteractiveWrapper
+            );
+            if !detached {
+                records.push(reject(
+                    RejectionReason::AttachmentNotDetached,
+                    Some(newest_ms),
+                ));
+                continue;
+            }
+
+            let (_, parent_changed_at_ms) = record.parent_transition();
+            let parent = row.and_then(|row| match row.parent {
+                ParentContext::Resolved {
+                    pid,
+                    start_time_secs,
+                } if start_time_secs != 0 => Some((pid, start_time_secs)),
+                _ => None,
+            });
+            let supervised = parent.is_some_and(|parent| {
+                parent_changed_at_ms.is_none()
+                    && view
+                        .provenance
+                        .get(&parent)
+                        .and_then(|row| row.program.as_deref())
+                        .is_some_and(|label| {
+                            matches!(
+                                label.to_ascii_lowercase().as_str(),
+                                "launchd" | "systemd" | "init"
+                            )
+                        })
+            });
+            if supervised {
+                records.push(reject(RejectionReason::ServiceSupervised, Some(newest_ms)));
+                continue;
+            }
+            if report.state != ReportState::Reportable {
+                records.push(reject(
+                    RejectionReason::NotReportable(report.reasons.clone()),
+                    Some(newest_ms),
+                ));
+                continue;
+            }
+
+            let observations: Vec<_> = record
+                .observations()
+                .iter()
+                .filter(|observation| observation.timestamp_ms <= view.now_ms)
+                .collect();
+            let span_ms = observations
+                .iter()
+                .map(|observation| observation.timestamp_ms)
+                .max()
+                .zip(
+                    observations
+                        .iter()
+                        .map(|observation| observation.timestamp_ms)
+                        .min(),
+                )
+                .map_or(0, |(max, min)| max - min);
+            if observations.len() < config.min_service_observations {
+                records.push(reject(RejectionReason::TooFewValidSamples, Some(newest_ms)));
+                continue;
+            }
+            if span_ms < config.min_service_span_ms {
+                records.push(reject(RejectionReason::SpanTooShort, Some(newest_ms)));
+                continue;
+            }
+
+            let previous = record.previous_parent_identity;
+            let changed = parent_changed_at_ms.is_some()
+                && previous.is_some_and(|before| parent.is_some_and(|now| now != before));
+            let lost = previous.is_some_and(|before| {
+                parent != Some(before) && !view.provenance.contains_key(&before)
+            });
+            let parent_signal = if changed {
+                ParentSignal::Changed
+            } else if lost {
+                ParentSignal::Lost
+            } else if parent.is_some() {
+                ParentSignal::Unchanged
+            } else {
+                ParentSignal::Unknown
+            };
+            let complete = endpoint_observed
+                && role_recognized
+                && (changed || lost)
+                && terminal == TerminalEvidence::Absent;
+            let confidence = capped_confidence(complete, reasons_cap_confidence(&report.reasons));
+            let detached_scans = observations
+                .iter()
+                .filter(|observation| observation.non_interactive_wrapper)
+                .count() as u32;
+
+            let mut evidence = FindingEvidence::from_record(record);
+            evidence.service = Some(ServiceEvidence {
+                observed: ServiceObserved {
+                    endpoint: EndpointEvidence {
+                        state,
+                        port,
+                        bind,
+                        observed_age_secs,
+                    },
+                    age_secs,
+                    detached_scans,
+                    terminal,
+                    parent: parent_signal,
+                },
+                inferred: ServiceInferred {
+                    role: hint.map_or(ServiceRole::Unknown, |hint| hint.role),
+                    port_hint: hint.and_then(|hint| hint.port_hint),
+                },
+            });
+            let role = hint.map_or(ServiceRole::Unknown, |hint| hint.role);
+            let terminal_phrase = if terminal == TerminalEvidence::Absent {
+                "with no terminal"
+            } else {
+                "with terminal unknown"
+            };
+            let explanation = if endpoint_observed {
+                format!(
+                    "ran a {} server for {} s while detached {} and a {} parent; listening on {}:{}; review this service",
+                    role,
+                    age_secs,
+                    terminal_phrase,
+                    parent_signal,
+                    bind.map_or("unknown", bind_scope_label),
+                    port.expect("observed endpoint has a port"),
+                )
+            } else {
+                format!(
+                    "ran a {} server for {} s while detached {} and a {} parent; no listening endpoint observed; review this service",
+                    role, age_secs, terminal_phrase, parent_signal,
+                )
+            };
+            findings.push(AdvisoryFinding {
+                id: FindingId {
+                    pid: identity.0,
+                    start_time_secs: identity.1,
+                    kind: self.kind(),
+                },
+                confidence,
+                observed_at_ms: newest_ms,
+                explanation,
                 evidence,
             });
             records.push(EvaluationRecord {
@@ -4156,6 +4461,7 @@ mod tests {
                     abandonment: None,
                     generation: None,
                     worker: None,
+                    service: None,
                 },
             };
             let tree = bare();
@@ -5105,6 +5411,476 @@ mod tests {
         #[test]
         fn worker_kind_is_not_action_eligible() {
             assert!(!FindingKind::DuplicateWorker.action_eligible());
+        }
+    }
+
+    mod service_tests {
+        use super::*;
+        use crate::listener::{ListenerEvidence, ListenerObservation};
+        use crate::service_role::ServiceRoleHint;
+        use std::collections::BTreeMap;
+
+        const START: u64 = 1_700_000_000;
+        const NOW_MS: u64 = 1_700_432_000_000; // five days after START
+        const MEMORY: u64 = 2 * 1024 * 1024; // 2 MiB: no memory floor applies
+
+        struct Fixture {
+            identity: (u32, u64),
+            history: ProcessHistory,
+            provenance: BTreeMap<(u32, u64), ProcessProvenance>,
+            session: BTreeMap<(u32, u64), SessionEvidence>,
+            now: u64,
+        }
+
+        fn stamps(now: u64) -> Vec<u64> {
+            (0..7).map(|index| now - 144_000 + index * 24_000).collect()
+        }
+
+        fn snapshot(pid: u32, start: u64, parent_pid: Option<u32>) -> ProcessSnapshot {
+            ProcessSnapshot {
+                pid,
+                parent_pid,
+                name: "python3".into(),
+                cpu_usage_percent: 0.0,
+                memory_bytes: MEMORY,
+                start_time_secs: start,
+            }
+        }
+
+        fn history_of(
+            stamps: &[u64],
+            pid: u32,
+            start: u64,
+            before: u32,
+            change: Option<(usize, u32)>,
+        ) -> ProcessHistory {
+            let mut history = ProcessHistory::new();
+            for (index, &at) in stamps.iter().enumerate() {
+                let parent = match change {
+                    Some((from, to)) if index >= from => to,
+                    _ => before,
+                };
+                history.record_scan(
+                    at,
+                    &[
+                        snapshot(pid, start, Some(parent)),
+                        snapshot(10, start, None),
+                        snapshot(20, start, None),
+                        snapshot(1, start, None),
+                    ],
+                );
+            }
+            history
+        }
+
+        fn hint(port: u16) -> Option<ServiceRoleHint> {
+            Some(ServiceRoleHint {
+                role: ServiceRole::PythonHttpServer,
+                port_hint: Some(port),
+            })
+        }
+
+        fn listener(now: u64, port: u16, bind: BindScope) -> Option<ListenerObservation> {
+            Some(ListenerObservation {
+                observed_at_ms: now - 5_000,
+                endpoints: vec![ListenerEvidence { port, bind }],
+            })
+        }
+
+        fn provenance_of(
+            pid: u32,
+            start: u64,
+            service: Option<ServiceRoleHint>,
+            listeners: Option<ListenerObservation>,
+            parent_pid: u32,
+            supervisor_label: &str,
+        ) -> BTreeMap<(u32, u64), ProcessProvenance> {
+            let other = |id: u32, program: &str, parent: ParentContext| ProcessProvenance {
+                pid: id,
+                start_time_secs: start,
+                executable: None,
+                program: Some(program.into()),
+                owner_uid: Some(501),
+                service: None,
+                listeners: None,
+                parent,
+            };
+            vec![
+                ProcessProvenance {
+                    pid,
+                    start_time_secs: start,
+                    executable: None,
+                    program: Some("python3".into()),
+                    owner_uid: Some(501),
+                    service,
+                    listeners,
+                    parent: ParentContext::Resolved {
+                        pid: parent_pid,
+                        start_time_secs: start,
+                    },
+                },
+                other(10, "claude", ParentContext::NoParent),
+                other(
+                    20,
+                    "zsh",
+                    ParentContext::Resolved {
+                        pid: 10,
+                        start_time_secs: start,
+                    },
+                ),
+                other(1, supervisor_label, ParentContext::NoParent),
+            ]
+            .into_iter()
+            .map(|row| (row.identity(), row))
+            .collect()
+        }
+
+        fn sessions_of(
+            pid: u32,
+            start: u64,
+            own: Option<(i64, i64, i64)>,
+        ) -> BTreeMap<(u32, u64), SessionEvidence> {
+            [42, 10, 20, 1]
+                .into_iter()
+                .map(|id| {
+                    let (tty, pgrp, tpgid) = if id == pid {
+                        own.unwrap_or((-1, 0, -1))
+                    } else {
+                        (-1, 0, -1)
+                    };
+                    let evidence = SessionEvidence {
+                        pid: id,
+                        start_time_secs: start,
+                        pgrp: Some(pgrp),
+                        session: None,
+                        tty: Some(tty),
+                        tpgid: Some(tpgid),
+                    };
+                    (evidence.identity(), evidence)
+                })
+                .collect()
+        }
+
+        fn fixture_at(pid: u32, start: u64, now: u64) -> Fixture {
+            Fixture {
+                identity: (pid, start),
+                history: history_of(&stamps(now), pid, start, 10, Some((3, 20))),
+                provenance: provenance_of(
+                    pid,
+                    start,
+                    hint(3099),
+                    listener(now, 3099, BindScope::Loopback),
+                    20,
+                    "launchd",
+                ),
+                session: sessions_of(pid, start, None),
+                now,
+            }
+        }
+
+        impl Fixture {
+            fn evaluate(&self) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
+                let view = EvaluationView {
+                    history: &self.history,
+                    provenance: &self.provenance,
+                    session: &self.session,
+                    monitor: None,
+                    now_ms: self.now,
+                };
+                ServiceDetector.evaluate(&view, &DetectorConfig::default())
+            }
+
+            fn outcome(&self) -> EvaluationOutcome {
+                self.evaluate()
+                    .1
+                    .into_iter()
+                    .find(|record| record.identity == self.identity)
+                    .expect("service identity has a record")
+                    .outcome
+            }
+
+            fn report(&self) -> AdvisoryFinding {
+                self.evaluate()
+                    .0
+                    .into_iter()
+                    .find(|finding| finding.id.identity() == self.identity)
+                    .expect("service identity is reported")
+            }
+        }
+
+        #[test]
+        fn positive_service_reports_observed_and_inferred_groups() {
+            let fixture = fixture_at(42, START, NOW_MS);
+            let found = fixture.report();
+
+            assert_eq!(found.confidence, Confidence::High);
+            assert_eq!(found.id.reference(), "42-1700000000-dev_service");
+            let service = found.evidence.service.as_ref().expect("service evidence");
+            assert_eq!(service.observed.endpoint.state, EndpointState::Observed);
+            assert_eq!(service.observed.endpoint.port, Some(3099));
+            assert_eq!(service.observed.endpoint.bind, Some(BindScope::Loopback));
+            assert_eq!(service.observed.endpoint.observed_age_secs, Some(5));
+            assert_eq!(service.observed.age_secs, 432_000);
+            assert_eq!(service.observed.terminal, TerminalEvidence::Absent);
+            assert_eq!(service.observed.parent, ParentSignal::Changed);
+            assert_eq!(service.inferred.role, ServiceRole::PythonHttpServer);
+            assert_eq!(service.inferred.port_hint, Some(3099));
+            assert!(found.explanation.contains("listening on loopback:3099"));
+            assert!(found.explanation.len() < 150, "{}", found.explanation);
+            for forbidden in [
+                "unused",
+                "abandoned",
+                "forgotten",
+                "no clients",
+                "idle means",
+            ] {
+                assert!(
+                    !found.explanation.contains(forbidden),
+                    "{}",
+                    found.explanation
+                );
+            }
+        }
+
+        #[test]
+        fn two_mib_service_is_reported_without_a_memory_floor() {
+            let fixture = fixture_at(42, START, NOW_MS);
+            assert_eq!(MEMORY, 2 * 1024 * 1024);
+            assert_eq!(
+                fixture.outcome(),
+                EvaluationOutcome::Reported {
+                    confidence: Confidence::High
+                }
+            );
+        }
+
+        #[test]
+        fn every_rule_table_rejection_is_reachable() {
+            let mut missing = fixture_at(42, START, NOW_MS);
+            missing.history = ProcessHistory::new();
+            assert_eq!(
+                missing.outcome(),
+                EvaluationOutcome::Rejected(RejectionReason::NoHistoryRow)
+            );
+
+            let zero = fixture_at(42, 0, NOW_MS);
+            assert_eq!(
+                zero.outcome(),
+                EvaluationOutcome::Rejected(RejectionReason::UnverifiableIdentity)
+            );
+
+            let mut disappeared = fixture_at(42, START, NOW_MS);
+            disappeared
+                .history
+                .record_scan(disappeared.now + 1_000, &[]);
+            disappeared.now += 1_000;
+            assert_eq!(
+                disappeared.outcome(),
+                EvaluationOutcome::Rejected(RejectionReason::Disappeared)
+            );
+
+            let mut future = fixture_at(42, START, NOW_MS);
+            future.now = 0;
+            assert_eq!(
+                future.outcome(),
+                EvaluationOutcome::Rejected(RejectionReason::MissingOrFutureObservation)
+            );
+
+            let mut stale = fixture_at(42, START, NOW_MS);
+            stale.now += 60_000;
+            assert_eq!(
+                stale.outcome(),
+                EvaluationOutcome::Rejected(RejectionReason::StaleObservation)
+            );
+
+            let mut no_role = fixture_at(42, START, NOW_MS);
+            let row = no_role.provenance.get_mut(&no_role.identity).unwrap();
+            row.service = None;
+            row.listeners = None;
+            assert_eq!(
+                no_role.outcome(),
+                EvaluationOutcome::Rejected(RejectionReason::NoRecognizedServiceRole)
+            );
+
+            let young = fixture_at(42, START, START * 1_000 + 3_600_000);
+            assert_eq!(
+                young.outcome(),
+                EvaluationOutcome::Rejected(RejectionReason::ServiceTooYoung)
+            );
+
+            let mut active = fixture_at(42, START, NOW_MS);
+            active.session.get_mut(&active.identity).unwrap().tty = Some(3);
+            active.session.get_mut(&active.identity).unwrap().pgrp = Some(7);
+            active.session.get_mut(&active.identity).unwrap().tpgid = Some(7);
+            assert_eq!(
+                active.outcome(),
+                EvaluationOutcome::Rejected(RejectionReason::ActiveContext)
+            );
+
+            let mut detached = fixture_at(42, START, NOW_MS);
+            detached.session.clear();
+            assert_eq!(
+                detached.outcome(),
+                EvaluationOutcome::Rejected(RejectionReason::AttachmentNotDetached)
+            );
+
+            let mut supervised = fixture_at(42, START, NOW_MS);
+            supervised.history = history_of(&stamps(NOW_MS), 42, START, 1, None);
+            supervised
+                .provenance
+                .get_mut(&supervised.identity)
+                .unwrap()
+                .parent = ParentContext::Resolved {
+                pid: 1,
+                start_time_secs: START,
+            };
+            assert_eq!(
+                supervised.outcome(),
+                EvaluationOutcome::Rejected(RejectionReason::ServiceSupervised)
+            );
+
+            let few_stamps: Vec<u64> = (0..4)
+                .map(|index| NOW_MS - 20_000 + index * 6_000)
+                .collect();
+            let mut few = fixture_at(42, START, NOW_MS);
+            few.history = history_of(&few_stamps, 42, START, 10, Some((3, 20)));
+            assert_eq!(
+                few.outcome(),
+                EvaluationOutcome::Rejected(RejectionReason::TooFewValidSamples)
+            );
+
+            let short_stamps: Vec<u64> = (0..7)
+                .map(|index| NOW_MS - 20_000 + index * 2_000)
+                .collect();
+            let mut short = fixture_at(42, START, NOW_MS);
+            short.history = history_of(&short_stamps, 42, START, 10, Some((3, 20)));
+            assert_eq!(
+                short.outcome(),
+                EvaluationOutcome::Rejected(RejectionReason::SpanTooShort)
+            );
+        }
+
+        #[test]
+        fn missing_or_absent_listener_reports_at_medium() {
+            let mut unknown = fixture_at(42, START, NOW_MS);
+            unknown
+                .provenance
+                .get_mut(&unknown.identity)
+                .unwrap()
+                .listeners = None;
+            let found = unknown.report();
+            assert_eq!(found.confidence, Confidence::Medium);
+            assert_eq!(
+                found
+                    .evidence
+                    .service
+                    .as_ref()
+                    .unwrap()
+                    .observed
+                    .endpoint
+                    .state,
+                EndpointState::Unknown
+            );
+            assert!(!found.explanation.contains("listening on"));
+            assert!(found.explanation.contains("no listening endpoint observed"));
+
+            let mut absent = fixture_at(42, START, NOW_MS);
+            absent
+                .provenance
+                .get_mut(&absent.identity)
+                .unwrap()
+                .listeners = Some(ListenerObservation {
+                observed_at_ms: NOW_MS - 5_000,
+                endpoints: vec![],
+            });
+            let found = absent.report();
+            assert_eq!(found.confidence, Confidence::Medium);
+            assert_eq!(
+                found
+                    .evidence
+                    .service
+                    .as_ref()
+                    .unwrap()
+                    .observed
+                    .endpoint
+                    .state,
+                EndpointState::Absent
+            );
+        }
+
+        #[test]
+        fn bind_scope_is_evidence_not_a_confidence_change() {
+            let mut wildcard = fixture_at(42, START, NOW_MS);
+            wildcard
+                .provenance
+                .get_mut(&wildcard.identity)
+                .unwrap()
+                .listeners = listener(NOW_MS, 3099, BindScope::Wildcard);
+            let loopback = fixture_at(42, START, NOW_MS).report();
+            let found = wildcard.report();
+            assert_eq!(found.confidence, loopback.confidence);
+            assert_eq!(found.confidence, Confidence::High);
+            assert_eq!(
+                found
+                    .evidence
+                    .service
+                    .as_ref()
+                    .unwrap()
+                    .observed
+                    .endpoint
+                    .bind,
+                Some(BindScope::Wildcard)
+            );
+            assert_eq!(
+                loopback
+                    .evidence
+                    .service
+                    .as_ref()
+                    .unwrap()
+                    .observed
+                    .endpoint
+                    .bind,
+                Some(BindScope::Loopback)
+            );
+            assert!(found.explanation.contains("listening on wildcard:3099"));
+        }
+
+        #[test]
+        fn same_port_with_a_different_start_time_is_a_different_finding() {
+            let old = fixture_at(42, START, NOW_MS).report();
+            let new = fixture_at(42, START + 1, NOW_MS).report();
+            assert_eq!(
+                old.evidence
+                    .service
+                    .as_ref()
+                    .unwrap()
+                    .observed
+                    .endpoint
+                    .port,
+                new.evidence
+                    .service
+                    .as_ref()
+                    .unwrap()
+                    .observed
+                    .endpoint
+                    .port
+            );
+            assert_ne!(old.id.identity(), new.id.identity());
+            assert_ne!(old.id.reference(), new.id.reference());
+        }
+
+        #[test]
+        fn no_service_finding_is_ever_low_confidence() {
+            let mut unknown = fixture_at(42, START, NOW_MS);
+            unknown
+                .provenance
+                .get_mut(&unknown.identity)
+                .unwrap()
+                .listeners = None;
+            for found in [fixture_at(42, START, NOW_MS).report(), unknown.report()] {
+                assert_ne!(found.confidence, Confidence::Low);
+                assert!(!FindingKind::DevService.action_eligible());
+            }
         }
     }
 }

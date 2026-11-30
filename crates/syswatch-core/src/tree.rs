@@ -231,8 +231,8 @@ pub struct OverlapDecision {
 }
 
 /// Drops nested tree findings, trees covered by an abandonment finding,
-/// individual findings covered by a reported tree, and worker findings whose
-/// anchor lies in a reported tree or under an abandonment finding.
+/// individual findings covered by a reported tree, and worker or dev-service
+/// findings whose identity lies in a reported tree or under an abandonment finding.
 ///
 /// `Abandoned` roots suppress nested abandonment and covered `MemoryTree` roots.
 /// Surviving `MemoryTree` roots suppress nested trees and individual memory findings.
@@ -319,7 +319,7 @@ pub fn suppress_overlaps(
                     .chain(std::iter::once(identity))
                     .any(|node| surviving_tree_ids.contains(&node))
         }
-        FindingKind::DuplicateWorker => {
+        FindingKind::DuplicateWorker | FindingKind::DevService => {
             let identity = finding.id.identity();
             let kept = if tree_ids.is_empty() && abandonment_ids.is_empty() {
                 None
@@ -1196,6 +1196,7 @@ mod tests {
                     abandonment: None,
                     generation: None,
                     worker: None,
+                    service: None,
                 },
             }
         }
@@ -1418,6 +1419,56 @@ mod tests {
                     .iter()
                     .any(|d| d.removed == worker.id && d.kept == abandoned.id)
             );
+        }
+
+        #[test]
+        fn dev_service_finding_is_dropped_inside_a_reported_tree() {
+            let provenance = fixture_scan();
+            let tree = finding(10, 1, FindingKind::MemoryTree);
+            let service = finding(30, 1, FindingKind::DevService);
+            let mut findings = vec![service.clone(), tree.clone()];
+
+            let decisions = suppress_overlaps(&mut findings, &provenance);
+
+            assert_eq!(ids(&findings), vec![tree.id]);
+            assert_eq!(
+                decisions,
+                vec![OverlapDecision {
+                    removed: service.id,
+                    kept: tree.id,
+                }]
+            );
+        }
+
+        #[test]
+        fn dev_service_finding_under_abandonment_is_dropped() {
+            let provenance = fixture_scan();
+            let abandoned = finding(10, 1, FindingKind::Abandoned);
+            let service = finding(30, 1, FindingKind::DevService);
+            let mut findings = vec![service.clone(), abandoned.clone()];
+
+            let decisions = suppress_overlaps(&mut findings, &provenance);
+
+            assert_eq!(ids(&findings), vec![abandoned.id]);
+            assert!(
+                decisions
+                    .iter()
+                    .any(|d| d.removed == service.id && d.kept == abandoned.id)
+            );
+        }
+
+        #[test]
+        fn dev_service_finding_outside_tree_and_abandonment_survives() {
+            let provenance = fixture_scan();
+            let tree = finding(10, 1, FindingKind::MemoryTree);
+            let abandoned = finding(40, 1, FindingKind::Abandoned);
+            let service = finding(50, 1, FindingKind::DevService);
+            let mut findings = vec![service.clone(), tree.clone(), abandoned.clone()];
+
+            let decisions = suppress_overlaps(&mut findings, &provenance);
+
+            assert!(ids(&findings).contains(&service.id));
+            assert!(!decisions.iter().any(|d| d.removed == service.id));
         }
 
         #[test]
