@@ -302,7 +302,11 @@ pub fn render_inspect(
             format!("  Endpoint: {endpoint}"),
             format!("  Observed age: {observed_age}"),
             format!("  Age: {} s", observed.age_secs),
-            format!("  Detached: {} scans", observed.detached_scans),
+            format!(
+                "  Detached: {} scan{}",
+                observed.detached_scans,
+                plural(observed.detached_scans as usize)
+            ),
             format!("  Terminal: {}", terminal_text(observed.terminal)),
             format!("  Parent: {}", observed.parent),
             "Inferred from arguments:".to_owned(),
