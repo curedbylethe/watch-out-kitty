@@ -20,8 +20,8 @@ domain stops at `cpu`, `memory`, `tree`, `detached` and `abandonment`. Changes t
 required fields, field meanings, or command behavior require a bump; a new
 finding kind is a required-field domain change, so adding `detached` raised the
 version to 2, adding `tree` raised it to 3, adding `abandonment` raised it to 4,
-and adding `generation` and `worker` raised it to 5. The `generation` evidence field is
-additive on its own; the kind domain requires the bump.
+and adding `generation` and `worker` raised it to 5. The `generation` and `worker` evidence fields
+are additive on their own; the kind domain requires the bump.
 
 A `status` reply also carries `build_version`, and `update` with `latest_version`
 and `url` when the daemon found a newer release. Both are additive fields in
@@ -63,7 +63,7 @@ The monitoring requests, the two non-action requests, the two close requests, an
 {"kind":"error","version":5,"code":"unavailable","message":"suggestions are not available until enough process history has been collected"}
 {"kind":"error","version":5,"code":"not_found","message":"finding 42-1700000000-memory is not among the current advisory findings"}
 {"kind":"suggestions","version":5,"evaluated_at_ms":1700003600000,"processes_updated_at_ms":1700003599000,"findings":[{"id":{"pid":42,"start_time_secs":1700000000,"kind":"generation"},"confidence":"high","observed_at_ms":1700003599000,"explanation":"pid 42 observed version 2.1.330 while version 2.1.332 was observed in the same scan; idle across 6 observations over 120 s at age 3720 s; review this older generation","evidence":{"sample_count":7,"span_ms":120000,"cpu":{"max_percent":0.1,"mean_percent":0.1,"valid_samples":6},"memory":{"latest_bytes":20480,"max_bytes":20480},"generation":{"older_version":"2.1.330","newer_version":"2.1.332","version_recognized":true,"observed_versions":2,"newer_generation_seen":true,"executable_missing":false,"executable_replaced":false,"age_secs":3720,"idle_ticks":6}}}]}
-{"kind":"suggestions","version":5,"evaluated_at_ms":1700003600000,"processes_updated_at_ms":1700003599000,"findings":[{"id":{"pid":42,"start_time_secs":1700000000,"kind":"worker"},"confidence":"high","observed_at_ms":1700003599000,"explanation":"Three idle workers share a supervisor; review this group","evidence":{"sample_count":7,"span_ms":120000,"worker":{"peer_count":3,"idle_peers":3,"shared_supervisor":true,"shared_session":true,"role":"daemon","observed_span_ms":120000}}}]}
+{"kind":"suggestions","version":5,"evaluated_at_ms":1700003600000,"processes_updated_at_ms":1700003599000,"findings":[{"id":{"pid":42,"start_time_secs":1700000000,"kind":"worker"},"confidence":"high","observed_at_ms":1700003599000,"explanation":"Three idle workers share a supervisor; review this group","evidence":{"sample_count":7,"span_ms":120000,"cpu":{"max_percent":0.1,"mean_percent":0.1,"valid_samples":6},"memory":{"latest_bytes":20480,"max_bytes":20480},"worker":{"peer_count":3,"idle_peers":3,"shared_supervisor":true,"shared_session":true,"role":"daemon","observed_span_ms":120000}}}]}
 ```
 
 
