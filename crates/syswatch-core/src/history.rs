@@ -1,7 +1,8 @@
 //! Bounded per-identity process history. An observed parentage change is recorded as one
-//! transition, not as a per-tick parentage log; the transition is kept across the identity's
-//! absence and return because it describes the observed lifetime. Tree membership is not
-//! recomputed here.
+//! transition, which the abandonment detector reads; each observation also carries the raw
+//! parent pid seen in its scan for later coverage checks. The transition is kept across the
+//! identity's absence and return because it describes the observed lifetime. Tree membership
+//! is not recomputed here.
 
 #[cfg(test)]
 mod tests {
@@ -163,6 +164,41 @@ mod tests {
         let record = history.get((7, 10)).unwrap();
         assert_eq!(record.parent_pid, Some(2));
         assert_eq!(record.parent_transition(), (Some(1), Some(200)));
+    }
+
+    #[test]
+    fn observation_carries_each_tick_parent_pid() {
+        let mut history = ProcessHistory::new();
+        let mut first = process(7, 10, "worker", 0.0, 20);
+        first.parent_pid = Some(1);
+        history.record_scan(100, &[first]);
+        let mut second = process(7, 10, "worker", 0.0, 20);
+        second.parent_pid = Some(1);
+        history.record_scan(200, &[second]);
+        let mut third = process(7, 10, "worker", 0.0, 20);
+        third.parent_pid = Some(5);
+        history.record_scan(300, &[third]);
+
+        let record = history.get((7, 10)).unwrap();
+        let parent_pids: Vec<_> = record
+            .observations()
+            .iter()
+            .map(|observation| observation.parent_pid)
+            .collect();
+        assert_eq!(parent_pids, vec![Some(1), Some(1), Some(5)]);
+        assert_eq!(record.parent_transition(), (Some(1), Some(300)));
+    }
+
+    #[test]
+    fn observation_parent_pid_is_none_when_unavailable() {
+        let mut history = ProcessHistory::new();
+        let mut worker = process(7, 10, "worker", 0.0, 20);
+        worker.parent_pid = None;
+        history.record_scan(100, &[worker]);
+
+        let record = history.get((7, 10)).unwrap();
+        assert_eq!(record.observations()[0].parent_pid, None);
+        assert_eq!(record.parent_transition(), (None, None));
     }
 
     #[test]
@@ -712,6 +748,10 @@ use crate::snapshot::ProcessSnapshot;
 pub struct ProcessObservation {
     /// Scan timestamp in milliseconds.
     pub timestamp_ms: u64,
+    /// Parent pid observed in this scan, or `None` when unavailable. Raw data for
+    /// coverage checks. Bounded retention cost: 1 024 processes × 64 observations ×
+    /// 8 bytes = 512 KiB worst case.
+    pub parent_pid: Option<u32>,
     /// CPU usage, or `None` for a cold or invalid sample.
     pub cpu_usage_percent: Option<f32>,
     /// Process memory in bytes.
@@ -891,6 +931,7 @@ impl ProcessHistory {
                     let mut observations = VecDeque::new();
                     observations.push_back(ProcessObservation {
                         timestamp_ms,
+                        parent_pid: process.parent_pid,
                         cpu_usage_percent: None,
                         memory_bytes: process.memory_bytes,
                         non_interactive_wrapper: false,
@@ -933,6 +974,7 @@ impl ProcessHistory {
                     record.disappeared_at_ms = None;
                     record.observations.push_back(ProcessObservation {
                         timestamp_ms,
+                        parent_pid: process.parent_pid,
                         cpu_usage_percent: process
                             .cpu_usage_percent
                             .is_finite()
