@@ -1284,22 +1284,8 @@ impl Detector for ExecutableGenerationDetector {
                 age_secs,
                 idle_ticks: idle.len() as u32,
             });
-            let mut confidence = if complete_history {
-                Confidence::High
-            } else {
-                Confidence::Medium
-            };
-            if report.reasons.iter().any(|reason| {
-                matches!(
-                    reason,
-                    ReportReason::MissingSessionEvidence
-                        | ReportReason::AncestryIncomplete
-                        | ReportReason::AncestryCycle
-                        | ReportReason::AncestryTooDeep
-                )
-            }) {
-                confidence = Confidence::Medium;
-            }
+            let confidence =
+                capped_confidence(complete_history, reasons_cap_confidence(&report.reasons));
             findings.push(AdvisoryFinding {
                 id: FindingId {
                     pid: identity.0,
@@ -1363,6 +1349,28 @@ struct WorkerCandidate {
     pgrp: Option<i64>,
     interactive: bool,
     idle: bool,
+    confidence_capped: bool,
+}
+
+/// Report reasons that cap any reported confidence at medium.
+fn reasons_cap_confidence(reasons: &[ReportReason]) -> bool {
+    reasons.iter().any(|reason| {
+        matches!(
+            reason,
+            ReportReason::MissingSessionEvidence
+                | ReportReason::AncestryIncomplete
+                | ReportReason::AncestryCycle
+                | ReportReason::AncestryTooDeep
+        )
+    })
+}
+
+fn capped_confidence(complete_history: bool, capped: bool) -> Confidence {
+    if complete_history && !capped {
+        Confidence::High
+    } else {
+        Confidence::Medium
+    }
 }
 
 fn worker_role(role: ExecutableRole) -> WorkerRole {
@@ -1529,6 +1537,7 @@ impl Detector for DuplicateWorkerDetector {
                 continue;
             };
             let report = advisory::assess(identity, view.provenance, view.session, view.monitor);
+            let confidence_capped = reasons_cap_confidence(&report.reasons);
             let interactive = report.attachment.verdict == AttachmentVerdict::Interactive;
             if report.state != ReportState::Reportable {
                 rejections.insert(
@@ -1623,6 +1632,7 @@ impl Detector for DuplicateWorkerDetector {
                 pgrp,
                 interactive,
                 idle,
+                confidence_capped,
             };
             groups
                 .entry((
@@ -1694,24 +1704,8 @@ impl Detector for DuplicateWorkerDetector {
                 role: *role,
                 observed_span_ms: anchor.idle_span_ms,
             });
-            let report =
-                advisory::assess(anchor.identity, view.provenance, view.session, view.monitor);
-            let mut confidence = if complete_history {
-                Confidence::High
-            } else {
-                Confidence::Medium
-            };
-            if report.reasons.iter().any(|reason| {
-                matches!(
-                    reason,
-                    ReportReason::MissingSessionEvidence
-                        | ReportReason::AncestryIncomplete
-                        | ReportReason::AncestryCycle
-                        | ReportReason::AncestryTooDeep
-                )
-            }) {
-                confidence = Confidence::Medium;
-            }
+            let confidence =
+                capped_confidence(complete_history, anchor.confidence_capped);
             findings.push(AdvisoryFinding {
                 id: FindingId {
                     pid: anchor.identity.0,
