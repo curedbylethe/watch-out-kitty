@@ -108,7 +108,7 @@ aggregate counts and bytes, with no member identities, names, paths, argv or
 environment data. A parent change or parent loss is evidence for review, never a
 verdict about the tree. Suppression drops nested `tree` findings, drops a tree
 whose root or ancestor has an abandonment finding, and drops individual `memory`
-findings under a reported tree.
+findings under a reported tree. The `dev_service` kind describes a recognized development server in a detached, unwatched context. It is advisory and never action-eligible. Its evidence splits into observed endpoint, age, context and parent signals and an inferred closed role with an optional port hint; it carries no name, path, argv, peer address or socket identity, and claims no request or usage evidence. A `dev_service` finding inside a reported tree or under an abandonment finding is dropped; memory, worker and generation findings stay.
 `wok explain <pid> [--start
 <secs>]` serves cached evaluation records as typed reasons; an explanation is
 evidence only and never authorizes a process action.
@@ -155,7 +155,7 @@ authorize a process action. Report eligibility and action eligibility are
 separate. Report eligibility decides whether a process may appear in a read-only
 finding; action eligibility decides whether a later advisory rule may consider
 it. A finding kind declares action eligibility: only `memory` is eligible, and
-new kinds, including `tree` and `abandonment`, default to false. Action eligibility reads no CPU,
+new kinds, including `tree`, `abandonment` and `dev_service`, default to false. Action eligibility reads no CPU,
 memory, or lifetime signal, and unknown terminal association does not mean detached.
 A zero start time is insufficient identity for advice; `Unknown` there is not
 evidence that the process is abandoned. A preflight assessment decides only

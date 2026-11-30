@@ -46,9 +46,11 @@ observation time, explanation, and evidence aggregated from retained process
 history samples. Evidence covers sampled CPU and memory activity; a detached
 finding also records its corroborator and run length, an abandonment finding
 records its classified signals and aggregates, a generation finding records
-sanitized observed version strings and idle-history aggregates, and a worker
-finding records counts, booleans, a role category and an observed span. The kind
-is `cpu`, `memory`, `tree`, `detached`, `abandonment`, `generation` or `worker`.
+sanitized observed version strings and idle-history aggregates, a worker
+finding records counts, booleans, a role category and an observed span, and a
+dev-service finding records observed endpoint, age, context and parent signals
+beside an inferred role and port hint. The kind is `cpu`, `memory`, `tree`,
+`detached`, `abandonment`, `generation`, `worker` or `dev_service`.
 Only `memory` is action-eligible; the other kinds are read-only advice.
 
 Confidence describes evidence coverage for the finding's kind. Low means fewer
@@ -195,6 +197,25 @@ or under an abandonment finding is dropped in the same suppression pass;
 generation findings are unaffected. The `worker` kind is advisory only and
 never action-eligible.
 
+The dev-service detector reads a recognized role from a bounded argument prefix
+and a listening endpoint from the identity-keyed probe, then requires wall-clock
+age of at least 86 400 seconds, at least six valid observations spanning at
+least 120 000 milliseconds, a newest observation no older than 30 000
+milliseconds, a detached context and no active terminal. A live, unchanged
+parent labelled `launchd`, `systemd` or `init` is rejected as supervised.
+Neither memory nor CPU is gated: a 2 MiB service qualifies. There is no
+confidence `low` report; weaker evidence is a named rejection. An observed
+endpoint, a recognized role, a changed or lost parent and a positively absent
+terminal give `high`; anything else gives `medium`, including a missing
+listener observation. Evidence splits into `observed` (endpoint state, port,
+bind, observation age, wall-clock age, detached scans, terminal and parent
+signal) and `inferred` (closed role and port hint). No name, path, argv,
+environment data, peer address or socket identity is carried, and no request or
+usage evidence is claimed. A dev-service finding inside a reported tree or
+under an abandonment finding is dropped in the same suppression pass; memory,
+worker and generation findings are unaffected. The `dev_service` kind is
+advisory only and never action-eligible.
+
 Executable grouping cost was measured on 2026-11-30 on an Apple M1 with
 `cargo run --release -p syswatch-core --example exe_group_bench`. The harness
 builds 1 024 identities in one executable family across three versions, records
@@ -253,9 +274,9 @@ evidence; a process whose chain does not fit is not read and stays unknown.
 
 ### Evaluation records and explanations
 Once the observation window is ready, each process tick produces one
-evaluation record per process per detector, with a named outcome. The six
+evaluation record per process per detector, with a named outcome. The seven
 detectors are idle memory, detached context, tree, abandonment, executable
-generation and duplicate worker. The daemon caches at most six records per process, 6 144 at the default process limit, for that tick, and
+generation, duplicate worker and development service. The daemon caches at most seven records per process, 7 168 at the default process limit, for that tick, and
 keeps no uncapped copy. Records are kept in identity order, so an
 identity beyond the bound explains as not evaluated. The records never cross the socket as raw session evidence: `wok
 explain` serves typed reasons, verdicts and detector outcomes from the cached
@@ -352,6 +373,6 @@ SIGKILL, retries, escalates, uses sudo, or acts on several processes. Background
 sampling, advisory findings, and any Kitty rendering stay read-only. A requested
 signal is not an exit: the kernel applies it to whichever process holds the PID at
 delivery, and macOS has no `pidfd` to close that gap. `wok close` refuses every
-advisory-only reference (`cpu`, `tree`, `detached`, `abandonment`, `generation`, `worker`) before connecting, as a
+advisory-only reference (`cpu`, `tree`, `detached`, `abandonment`, `generation`, `worker`, `dev_service`) before connecting, as a
 courtesy; the core preflight is the guard. A dismissed memory finding can still
 be closed by its full reference; the preview shows its current evidence.
