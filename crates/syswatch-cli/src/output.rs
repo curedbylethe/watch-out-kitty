@@ -2,10 +2,13 @@ use syswatch_core::{
     AttachmentGap, EvaluationOutcome, RejectionReason, ReportReason, ReportState, Resolution,
     action::{ActionDenial, ActionFailure, ActionOutcome},
     explain::Disposition,
-    findings::{self, AbandonmentSignal, FindingId},
+    findings::{self, AbandonmentSignal, EndpointState, FindingId},
+    listener::BindScope,
     preflight,
     protocol::{ErrorCode, Response},
     report::{self, ProcessSort, format_bytes, format_cpu_percent},
+    service_role::ServiceRole,
+    session::TerminalEvidence,
 };
 
 pub fn render_status(response: &Response, now_ms: u64) -> Result<String, String> {
@@ -275,6 +278,46 @@ pub fn render_inspect(
             worker.observed_span_ms as f64 / 1000.0,
         )
     });
+    let service = evidence.service.as_ref().map(|service| {
+        let observed = &service.observed;
+        let endpoint = match observed.endpoint.state {
+            EndpointState::Observed => {
+                let port = observed.endpoint.port.unwrap_or(0);
+                match observed.endpoint.bind {
+                    Some(BindScope::Loopback) => format!("127.0.0.1:{port} (loopback)"),
+                    Some(BindScope::Wildcard) => format!("0.0.0.0:{port} (wildcard)"),
+                    Some(BindScope::Specific) => format!("port {port} (specific address)"),
+                    Some(BindScope::Unknown) | None => format!("port {port} (address unknown)"),
+                }
+            }
+            EndpointState::Absent => "none observed".to_owned(),
+            EndpointState::Unknown => "not probed".to_owned(),
+            _ => "not probed".to_owned(),
+        };
+        let observed_age = observed
+            .endpoint
+            .observed_age_secs
+            .map_or_else(|| "not observed".to_owned(), |age| format!("{age} s"));
+        [
+            "Observed:".to_owned(),
+            format!("  Endpoint: {endpoint}"),
+            format!("  Observed age: {observed_age}"),
+            format!("  Age: {} s", observed.age_secs),
+            format!("  Detached: {} scans", observed.detached_scans),
+            format!("  Terminal: {}", terminal_text(observed.terminal)),
+            format!("  Parent: {}", observed.parent),
+            "Inferred from arguments:".to_owned(),
+            format!("  Role: {}", service_role_text(service.inferred.role)),
+            format!(
+                "  Port hint: {}",
+                service
+                    .inferred
+                    .port_hint
+                    .map_or_else(|| "none".to_owned(), |port| port.to_string())
+            ),
+        ]
+        .join("\n")
+    });
     let cpu = match (&evidence.cpu, &evidence.tree) {
         (None, _) => "  CPU: not measured".to_owned(),
         (Some(cpu), None) => format!(
@@ -318,6 +361,9 @@ pub fn render_inspect(
     }
     if let Some(worker) = worker {
         evidence_lines.push(worker);
+    }
+    if let Some(service) = service {
+        evidence_lines.push(service);
     }
     evidence_lines.extend([samples, cpu, memory]);
     let evidence_lines = evidence_lines.join("\n");
@@ -540,6 +586,25 @@ fn signal_list(signals: &[AbandonmentSignal]) -> String {
     }
 }
 
+fn terminal_text(terminal: TerminalEvidence) -> &'static str {
+    match terminal {
+        TerminalEvidence::Present => "present",
+        TerminalEvidence::Absent => "absent",
+        TerminalEvidence::Unknown => "unknown",
+    }
+}
+
+fn service_role_text(role: ServiceRole) -> &'static str {
+    match role {
+        ServiceRole::Unknown => "unknown",
+        ServiceRole::PythonHttpServer => "python http server",
+        ServiceRole::NodeDevServer => "node dev server",
+        ServiceRole::DenoDevServer => "deno dev server",
+        ServiceRole::PhpDevServer => "php dev server",
+        ServiceRole::RubyHttpd => "ruby httpd",
+    }
+}
+
 fn rejection_reason_text(reason: &RejectionReason) -> String {
     match reason {
         RejectionReason::NoHistoryRow => "no history row".to_owned(),
@@ -580,6 +645,9 @@ fn rejection_reason_text(reason: &RejectionReason) -> String {
         RejectionReason::MultipleSessions => "multiple sessions".to_owned(),
         RejectionReason::RoleUnrecognized => "role unrecognized".to_owned(),
         RejectionReason::FamilyUnresolved => "family unresolved".to_owned(),
+        RejectionReason::NoRecognizedServiceRole => "no recognized service role".to_owned(),
+        RejectionReason::ServiceTooYoung => "service age below minimum".to_owned(),
+        RejectionReason::ServiceSupervised => "service has a supervisor parent".to_owned(),
         RejectionReason::NotReportable(reasons) => format!(
             "not reportable: {}",
             reasons
@@ -717,12 +785,16 @@ mod tests {
         evaluation::{EvaluationOutcome, RejectionReason},
         findings::{
             AbandonmentEvidence, AbandonmentSignal, AdvisoryFinding, Confidence, CpuActivity,
-            FindingEvidence, FindingId, FindingKind, GenerationEvidence, MemoryActivity,
-            TreeEvidence, WorkerEvidence, WorkerRole,
+            EndpointEvidence, EndpointState, FindingEvidence, FindingId, FindingKind,
+            GenerationEvidence, MemoryActivity, ParentSignal, ServiceEvidence, ServiceInferred,
+            ServiceObserved, TreeEvidence, WorkerEvidence, WorkerRole,
         },
+        listener::BindScope,
         preflight::{PreflightAssessment, PreflightConclusion, PreflightReason, RequestedAction},
         protocol::{ErrorCode, PROTOCOL_VERSION, ProtocolError, Response},
         report::ProcessSort,
+        service_role::ServiceRole,
+        session::TerminalEvidence,
         snapshot::{AggregateSnapshot, ProcessSnapshot},
     };
 
@@ -1218,6 +1290,123 @@ mod tests {
         assert!(rendered.contains("  Observed span: 120.0s\n"));
     }
 
+    fn service_finding(
+        state: EndpointState,
+        port: Option<u16>,
+        bind: Option<BindScope>,
+        observed_age_secs: Option<u64>,
+        role: ServiceRole,
+        port_hint: Option<u16>,
+    ) -> AdvisoryFinding {
+        let mut found = inspect_finding(
+            42,
+            1_700_000_000,
+            FindingKind::DevService,
+            "detached development service running for days; review this service",
+        );
+        found.evidence.service = Some(ServiceEvidence {
+            observed: ServiceObserved {
+                endpoint: EndpointEvidence {
+                    state,
+                    port,
+                    bind,
+                    observed_age_secs,
+                },
+                age_secs: 432_000,
+                detached_scans: 3,
+                terminal: TerminalEvidence::Absent,
+                parent: ParentSignal::Changed,
+            },
+            inferred: ServiceInferred { role, port_hint },
+        });
+        found
+    }
+
+    #[test]
+    fn inspect_renders_observed_service_without_a_verdict() {
+        let found = service_finding(
+            EndpointState::Observed,
+            Some(3099),
+            Some(BindScope::Loopback),
+            Some(42),
+            ServiceRole::PythonHttpServer,
+            Some(3099),
+        );
+        let rendered = render_inspect(
+            &suggestions(vec![found]),
+            reference(42, 1_700_000_000, FindingKind::DevService),
+            NOW,
+        )
+        .unwrap();
+        assert!(rendered.starts_with("Finding: 42-1700000000-dev_service\nKind: dev_service\n"));
+        let observed = rendered.find("\nObserved:\n").unwrap();
+        let inferred = rendered.find("\nInferred from arguments:\n").unwrap();
+        assert!(observed < inferred);
+        for line in [
+            "  Endpoint: 127.0.0.1:3099 (loopback)",
+            "  Observed age: 42 s",
+            "  Age: 432000 s",
+            "  Detached: 3 scans",
+            "  Terminal: absent",
+            "  Parent: changed",
+            "  Role: python http server",
+            "  Port hint: 3099",
+        ] {
+            assert!(rendered.contains(line), "missing {line:?} in {rendered}");
+        }
+        let evidence = rendered.split("\n\n").nth(1).unwrap();
+        for word in ["unused", "abandoned", "forgotten", "safe", "no clients"] {
+            assert!(!evidence.contains(word), "{word} in {evidence}");
+        }
+        assert!(
+            !evidence
+                .split("Inferred from arguments:")
+                .next()
+                .unwrap()
+                .contains("hint")
+        );
+    }
+
+    #[test]
+    fn inspect_renders_wildcard_endpoint_with_wildcard_address() {
+        let found = service_finding(
+            EndpointState::Observed,
+            Some(8080),
+            Some(BindScope::Wildcard),
+            Some(12),
+            ServiceRole::NodeDevServer,
+            Some(8080),
+        );
+        let rendered = render_inspect(
+            &suggestions(vec![found]),
+            reference(42, 1_700_000_000, FindingKind::DevService),
+            NOW,
+        )
+        .unwrap();
+        assert!(rendered.contains("  Endpoint: 0.0.0.0:8080 (wildcard)\n"));
+        assert!(rendered.contains("  Role: node dev server\n"));
+    }
+
+    #[test]
+    fn inspect_renders_absent_and_unprobed_endpoint_lines() {
+        for (state, line) in [
+            (EndpointState::Absent, "  Endpoint: none observed"),
+            (EndpointState::Unknown, "  Endpoint: not probed"),
+        ] {
+            let found = service_finding(state, None, None, None, ServiceRole::Unknown, None);
+            let rendered = render_inspect(
+                &suggestions(vec![found]),
+                reference(42, 1_700_000_000, FindingKind::DevService),
+                NOW,
+            )
+            .unwrap();
+            assert!(rendered.contains(line), "missing {line:?} in {rendered}");
+            assert!(rendered.contains("  Observed age: not observed\n"));
+            assert!(rendered.contains("  Role: unknown\n"));
+            assert!(rendered.contains("  Port hint: none\n"));
+        }
+    }
+
     #[test]
     fn inspect_explains_observed_and_inferred_evidence_without_a_verdict() {
         let mut found = inspect_finding(
@@ -1475,6 +1664,26 @@ mod tests {
             (RejectionReason::MultipleSessions, "multiple sessions"),
             (RejectionReason::RoleUnrecognized, "role unrecognized"),
             (RejectionReason::FamilyUnresolved, "family unresolved"),
+        ] {
+            assert_eq!(rejection_reason_text(&reason), text);
+        }
+    }
+
+    #[test]
+    fn explain_names_the_service_rejection_reasons() {
+        for (reason, text) in [
+            (
+                RejectionReason::NoRecognizedServiceRole,
+                "no recognized service role",
+            ),
+            (
+                RejectionReason::ServiceTooYoung,
+                "service age below minimum",
+            ),
+            (
+                RejectionReason::ServiceSupervised,
+                "service has a supervisor parent",
+            ),
         ] {
             assert_eq!(rejection_reason_text(&reason), text);
         }
