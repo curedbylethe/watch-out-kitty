@@ -29,6 +29,7 @@ pub struct Scheduler<C, S> {
     config: MonitoringConfig,
     aggregate_deadline: Instant,
     process_deadline: Instant,
+    listener_deadline: Instant,
     latest: Arc<Mutex<LatestSnapshot>>,
 }
 
@@ -41,6 +42,7 @@ impl<C: Clock, S: Sampler> Scheduler<C, S> {
             config,
             aggregate_deadline: now,
             process_deadline: now,
+            listener_deadline: now,
             latest: Arc::new(Mutex::new(LatestSnapshot::default())),
         }
     }
@@ -77,7 +79,15 @@ impl<C: Clock, S: Sampler> Scheduler<C, S> {
                 self.process_deadline =
                     checked_deadline(self.clock.now(), self.config.process_interval())?;
             }
-            let deadline = self.aggregate_deadline.min(self.process_deadline);
+            if self.clock.now() >= self.listener_deadline {
+                self.sampler.refresh_listeners();
+                self.listener_deadline =
+                    checked_deadline(self.clock.now(), self.config.listener_interval())?;
+            }
+            let deadline = self
+                .aggregate_deadline
+                .min(self.process_deadline)
+                .min(self.listener_deadline);
             if self.clock.wait_until(deadline) == WaitOutcome::Shutdown {
                 return Ok(());
             }
@@ -161,6 +171,9 @@ mod tests {
                 evaluations: Vec::new(),
             }
         }
+        fn refresh_listeners(&mut self) {
+            self.calls.push("listener");
+        }
     }
     impl FakeClock {
         fn new(now: Instant, shutdown_after: usize) -> (Self, Rc<Cell<Instant>>) {
@@ -181,11 +194,14 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_refreshes_both_categories_on_the_first_tick() {
+    fn scheduler_refreshes_all_categories_on_the_first_tick() {
         let (clock, _) = FakeClock::new(Instant::now(), 1);
         let mut scheduler = Scheduler::new(clock, FakeSampler::default(), config(1, 5));
         scheduler.run().unwrap();
-        assert_eq!(scheduler.sampler.calls, ["aggregate", "process"]);
+        assert_eq!(
+            scheduler.sampler.calls,
+            ["aggregate", "process", "listener"]
+        );
     }
     #[test]
     fn independent_intervals_refresh_only_the_due_category() {
@@ -194,7 +210,7 @@ mod tests {
         scheduler.run().unwrap();
         assert_eq!(
             scheduler.sampler.calls,
-            ["aggregate", "process", "aggregate", "process"]
+            ["aggregate", "process", "listener", "aggregate", "process"]
         );
     }
     #[test]
@@ -212,7 +228,10 @@ mod tests {
             scheduler.clock.waits.borrow()[0],
             start + Duration::from_secs(7)
         );
-        assert_eq!(scheduler.sampler.calls, ["aggregate", "process"]);
+        assert_eq!(
+            scheduler.sampler.calls,
+            ["aggregate", "process", "listener"]
+        );
     }
     #[test]
     fn unrepresentable_deadline_is_reported() {
@@ -223,7 +242,7 @@ mod tests {
         let (clock, _) = FakeClock::new(Instant::now(), 1);
         let mut scheduler = Scheduler::new(clock, FakeSampler::default(), config(1, 5));
         scheduler.run().unwrap();
-        assert_eq!(scheduler.sampler.calls.len(), 2);
+        assert_eq!(scheduler.sampler.calls.len(), 3);
     }
 
     #[test]
@@ -235,5 +254,24 @@ mod tests {
         assert!(scheduler.latest().is_some());
         assert!(scheduler.latest().is_some());
         assert_eq!(scheduler.sampler.calls.len(), calls);
+    }
+
+    #[test]
+    fn listener_refresh_runs_on_its_own_cadence() {
+        let (clock, _) = FakeClock::new(Instant::now(), 5);
+        let config = config(1, 2)
+            .with_listener_interval(Duration::from_secs(6))
+            .unwrap();
+        let mut scheduler = Scheduler::new(clock, FakeSampler::default(), config);
+        scheduler.run().unwrap();
+        assert_eq!(
+            scheduler
+                .sampler
+                .calls
+                .iter()
+                .filter(|name| **name == "listener")
+                .count(),
+            1
+        );
     }
 }
