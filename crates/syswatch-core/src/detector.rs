@@ -56,27 +56,27 @@ pub const DEFAULT_MIN_ABANDONMENT_TICKS: usize = 3;
 pub const DEFAULT_MIN_ABANDONMENT_SPAN_MS: u64 = 120_000;
 /// Default minimum observed signals for an abandonment candidate.
 pub const DEFAULT_MIN_ABANDONMENT_SIGNALS: usize = 2;
-/// Provisional (Q-04): minimum wall-clock age of an older generation, in seconds.
+/// Provisional: minimum wall-clock age of an older generation, in seconds.
 pub const DEFAULT_MIN_GENERATION_AGE_SECS: u64 = 3_600;
-/// Provisional (Q-04): minimum count of valid idle observations of an older generation.
+/// Provisional: minimum count of valid idle observations of an older generation.
 pub const DEFAULT_MIN_GENERATION_OBSERVATIONS: usize = 6;
-/// Provisional (Q-04): minimum span of valid idle observations, in milliseconds.
+/// Provisional: minimum span of valid idle observations, in milliseconds.
 pub const DEFAULT_MIN_GENERATION_SPAN_MS: u64 = 120_000;
-/// Provisional (Q-04): maximum CPU percentage on every retained tick of an older generation.
+/// Provisional: maximum CPU percentage on every retained tick of an older generation.
 pub const DEFAULT_MAX_GENERATION_IDLE_CPU_PERCENT: f32 = 1.0;
-/// Provisional (Q-04): maximum age of the newest supporting observation, in milliseconds.
+/// Provisional: maximum age of the newest supporting observation, in milliseconds.
 pub const DEFAULT_MAX_GENERATION_STALENESS_MS: u64 = 30_000;
-/// Provisional (Q-04): minimum identities in a duplicate worker group.
+/// Provisional: minimum identities in a duplicate worker group.
 pub const DEFAULT_MIN_WORKER_PEERS: u32 = 3;
-/// Provisional (Q-04): minimum idle identities in a duplicate worker group.
+/// Provisional: minimum idle identities in a duplicate worker group.
 pub const DEFAULT_MIN_IDLE_WORKER_PEERS: u32 = 2;
-/// Provisional (Q-04): maximum CPU percentage on every retained tick of a worker peer.
+/// Provisional: maximum CPU percentage on every retained tick of a worker peer.
 pub const DEFAULT_MAX_WORKER_IDLE_CPU_PERCENT: f32 = 1.0;
-/// Provisional (Q-04): minimum valid idle observations of a worker peer.
+/// Provisional: minimum valid idle observations of a worker peer.
 pub const DEFAULT_MIN_WORKER_OBSERVATIONS: usize = 6;
-/// Provisional (Q-04): minimum span of valid idle observations, in milliseconds.
+/// Provisional: minimum span of valid idle observations, in milliseconds.
 pub const DEFAULT_MIN_WORKER_SPAN_MS: u64 = 120_000;
-/// Provisional (Q-04): maximum age of the newest supporting observation, in milliseconds.
+/// Provisional: maximum age of the newest supporting observation, in milliseconds.
 pub const DEFAULT_MAX_WORKER_STALENESS_MS: u64 = 30_000;
 
 /// Thresholds for history-only candidate evaluation.
@@ -116,27 +116,27 @@ pub struct DetectorConfig {
     pub min_abandonment_span_ms: u64,
     /// Minimum observed signals corroborating an abandonment candidate.
     pub min_abandonment_signals: usize,
-    /// Provisional (Q-04): minimum wall-clock age of an older generation, in seconds.
+    /// Provisional: minimum wall-clock age of an older generation, in seconds.
     pub min_generation_age_secs: u64,
-    /// Provisional (Q-04): minimum count of valid idle observations of an older generation.
+    /// Provisional: minimum count of valid idle observations of an older generation.
     pub min_generation_observations: usize,
-    /// Provisional (Q-04): minimum span of valid idle observations, in milliseconds.
+    /// Provisional: minimum span of valid idle observations, in milliseconds.
     pub min_generation_span_ms: u64,
-    /// Provisional (Q-04): maximum CPU percentage on every retained tick of an older generation.
+    /// Provisional: maximum CPU percentage on every retained tick of an older generation.
     pub max_generation_idle_cpu_percent: f32,
-    /// Provisional (Q-04): maximum age of the newest supporting observation, in milliseconds.
+    /// Provisional: maximum age of the newest supporting observation, in milliseconds.
     pub max_generation_staleness_ms: u64,
-    /// Provisional (Q-04): minimum identities in a duplicate worker group.
+    /// Provisional: minimum identities in a duplicate worker group.
     pub min_worker_peers: u32,
-    /// Provisional (Q-04): minimum idle identities in a duplicate worker group.
+    /// Provisional: minimum idle identities in a duplicate worker group.
     pub min_idle_worker_peers: u32,
-    /// Provisional (Q-04): maximum CPU percentage on every retained tick of a worker peer.
+    /// Provisional: maximum CPU percentage on every retained tick of a worker peer.
     pub max_worker_idle_cpu_percent: f32,
-    /// Provisional (Q-04): minimum valid idle observations of a worker peer.
+    /// Provisional: minimum valid idle observations of a worker peer.
     pub min_worker_observations: usize,
-    /// Provisional (Q-04): minimum span of valid idle observations, in milliseconds.
+    /// Provisional: minimum span of valid idle observations, in milliseconds.
     pub min_worker_span_ms: u64,
-    /// Provisional (Q-04): maximum age of the newest supporting observation, in milliseconds.
+    /// Provisional: maximum age of the newest supporting observation, in milliseconds.
     pub max_worker_staleness_ms: u64,
 }
 impl Default for DetectorConfig {
@@ -994,7 +994,7 @@ fn generation_version_numbers(version: &ExeVersion) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some((major, minor, patch))
 }
 
-/// Keeps only digits and dots, capped at 32 bytes (Q-05). No path or name.
+/// Keeps only digits and dots, capped at 32 bytes. No path or name.
 fn sanitize_generation_version(version: &ExeVersion) -> Option<String> {
     let sanitized: String = version
         .0
@@ -1434,7 +1434,7 @@ impl Detector for DuplicateWorkerDetector {
         view: &EvaluationView<'_>,
         config: &DetectorConfig,
     ) -> (Vec<AdvisoryFinding>, Vec<EvaluationRecord>) {
-        // family_key is the program_key/install_key pair from STAGE-01.
+        // family_key is the program_key/install_key pair.
         type GroupKey = (String, WorkerRole, u32, WorkerSupervisor);
 
         let identities: BTreeSet<_> = view.provenance.keys().copied().collect();
@@ -5046,7 +5046,7 @@ mod tests {
 
         #[test]
         fn fresh_daemon_and_spare_produce_no_worker_or_generation_finding() {
-            // Worker half of the STAGE-03 negative case; both kinds are checked.
+            // Worker half of the negative case; both kinds are checked.
             let members = [(100, 1_700_000_000), (101, 1_700_000_000)];
             let families = vec![
                 family_with_version("2.1.330", ExecutableRole::Daemon, "apps"),

@@ -148,7 +148,7 @@ IPC, or rendering, and they are not a wall-clock budget for the daemon path.
 The generation detector groups current-scan identities by executable family and
 owner UID. A group needs at least two distinct recognized versions in that scan;
 each member numerically below the newest observed version is a candidate. The
-provisional floors (Q-04) are a start time at least 3 600 seconds old, at least
+provisional floors are a start time at least 3 600 seconds old, at least
 six valid observations spanning at least 120 000 milliseconds, no retained tick
 above 1.0% CPU, and a newest supporting observation no older than 30 000
 milliseconds. A missing or replaced executable is evidence on a candidate that
@@ -172,7 +172,7 @@ and a shared supervisor identity or shared session/pgrp. One member with a
 positive controlling terminal rejects the whole group as `multiple_sessions`,
 so intentional concurrent sessions are not flagged. Otherwise a too-small,
 too-busy or uncorroborated group is `redundancy_uncorroborated`. These floors
-are provisional (Q-04). One finding is emitted per group, anchored at the
+are provisional. One finding is emitted per group, anchored at the
 earliest first-seen idle identity with a `(pid, start_time_secs)` tie-break;
 `peer_count` is the group size. Each candidate identity gets an evaluation
 record, including rejections, so `wok explain` answers for peers. Evidence
