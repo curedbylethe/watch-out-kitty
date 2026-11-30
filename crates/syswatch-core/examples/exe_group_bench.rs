@@ -111,7 +111,6 @@ fn observations() -> BTreeMap<(u32, u64), ExecutableObservation> {
                 ExecutableObservation {
                     family: family(index),
                     missing: false,
-                    replaced: false,
                 },
             )
         })

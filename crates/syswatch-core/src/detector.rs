@@ -4249,7 +4249,6 @@ mod tests {
                                 ExecutableObservation {
                                     family: family.clone(),
                                     missing,
-                                    replaced: false,
                                 },
                             )
                         })
@@ -4660,7 +4659,6 @@ mod tests {
                             ExecutableObservation {
                                 family: family.clone(),
                                 missing: false,
-                                replaced: false,
                             },
                         )
                     })
