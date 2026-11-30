@@ -395,9 +395,10 @@ fn parse_reference(value: &str) -> Result<FindingId, String> {
         "abandonment" => FindingKind::Abandoned,
         "generation" => FindingKind::ExecutableGeneration,
         "worker" => FindingKind::DuplicateWorker,
+        "dev_service" => FindingKind::DevService,
         _ => {
             return Err(
-                "invalid finding reference: kind must be cpu, memory, tree, detached, abandonment, generation or worker"
+                "invalid finding reference: kind must be cpu, memory, tree, detached, abandonment, generation, worker or dev_service"
                     .to_owned(),
             );
         }
@@ -989,6 +990,21 @@ mod tests {
     }
 
     #[test]
+    fn dev_service_reference_is_parsed_and_rendered() {
+        let reference = parse(args(&["inspect", "42-100-dev_service"])).unwrap();
+        let id = match reference {
+            Command::Inspect { reference } => reference,
+            other => panic!("expected inspect, got {other:?}"),
+        };
+        assert_eq!(id.kind, FindingKind::DevService);
+        assert_eq!(id.reference(), "42-100-dev_service");
+        assert_eq!(
+            parse(args(&["dismiss", &id.reference()])),
+            Ok(Command::Dismiss { reference: id })
+        );
+    }
+
+    #[test]
     fn dismiss_requires_one_reference_and_answers_help() {
         let error = parse(args(&["dismiss"])).unwrap_err();
         assert!(
@@ -1218,11 +1234,11 @@ mod tests {
             ),
             (
                 "42-5-disk",
-                "invalid finding reference: kind must be cpu, memory, tree, detached, abandonment, generation or worker",
+                "invalid finding reference: kind must be cpu, memory, tree, detached, abandonment, generation, worker or dev_service",
             ),
             (
                 "42-5-Memory",
-                "invalid finding reference: kind must be cpu, memory, tree, detached, abandonment, generation or worker",
+                "invalid finding reference: kind must be cpu, memory, tree, detached, abandonment, generation, worker or dev_service",
             ),
         ];
         for (value, message) in cases {

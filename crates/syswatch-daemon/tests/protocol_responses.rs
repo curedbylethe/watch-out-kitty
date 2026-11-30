@@ -49,7 +49,7 @@ fn status_response_carries_the_aggregate_and_freshness() {
     let line = poll(&daemon, RequestCommand::Status, |line| {
         line.contains("\"kind\":\"status\"")
     });
-    assert!(line.contains("\"version\":5"));
+    assert!(line.contains("\"version\":6"));
     assert!(field_u64(&line, "timestamp_ms").is_some());
     let cpu = field_f64(&line, "cpu_usage_percent").unwrap();
     assert!(cpu.is_finite() && (0.0..=100.0).contains(&cpu));
@@ -191,6 +191,7 @@ fn detached_finding(pid: u32, start_time_secs: u64) -> AdvisoryFinding {
             abandonment: None,
             generation: None,
             worker: None,
+            service: None,
         },
     }
 }
@@ -236,6 +237,7 @@ fn abandonment_finding(pid: u32, start_time_secs: u64) -> AdvisoryFinding {
             }),
             generation: None,
             worker: None,
+            service: None,
         },
     }
 }

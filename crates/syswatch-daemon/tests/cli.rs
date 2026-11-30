@@ -500,6 +500,7 @@ fn explain_and_dismiss_work_against_a_live_daemon() {
             abandonment: None,
             generation: None,
             worker: None,
+            service: None,
         },
     };
     let now_ms = timestamp_ms();
@@ -677,6 +678,7 @@ fn tree_findings_are_served_once_and_dismissible_against_a_live_daemon() {
             abandonment: None,
             generation: None,
             worker: None,
+            service: None,
         },
     };
     let provenance = |pid: u32, parent: ParentContext| ProcessProvenance {
@@ -903,6 +905,7 @@ fn abandonment_finding_is_served_and_close_refuses_it() {
             }),
             generation: None,
             worker: None,
+            service: None,
         },
     };
     let reasons = [
