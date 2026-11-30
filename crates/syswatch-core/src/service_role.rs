@@ -118,10 +118,10 @@ fn port_hint(args: &[&str]) -> Option<u16> {
             if let Some(port) = decimal_port(value) {
                 return Some(port);
             }
-        } else if arg == "--port" {
-            if let Some(port) = iter.next().and_then(decimal_port) {
-                return Some(port);
-            }
+        } else if arg == "--port"
+            && let Some(port) = iter.next().and_then(decimal_port)
+        {
+            return Some(port);
         }
     }
     args.iter().copied().find_map(decimal_port)
