@@ -2222,11 +2222,11 @@ impl Detector for ServiceDetector {
             let lost = previous.is_some_and(|before| {
                 parent != Some(before) && !view.provenance.contains_key(&before)
             });
-            let parent_signal = if changed {
-                ParentSignal::Changed
-            } else if lost {
+            let parent_signal = if lost {
                 ParentSignal::Lost
-            } else if parent.is_some() {
+            } else if changed {
+                ParentSignal::Changed
+            } else if parent.is_some() && parent_changed_at_ms.is_none() {
                 ParentSignal::Unchanged
             } else {
                 ParentSignal::Unknown
@@ -2238,7 +2238,7 @@ impl Detector for ServiceDetector {
             let confidence = capped_confidence(complete, reasons_cap_confidence(&report.reasons));
             let detached_scans = observations
                 .iter()
-                .filter(|observation| observation.non_interactive_wrapper)
+                .filter(|observation| observation.detached)
                 .count() as u32;
 
             let mut evidence = FindingEvidence::from_record(record);
@@ -5469,6 +5469,7 @@ mod tests {
                         snapshot(1, start, None),
                     ],
                 );
+                history.mark_detached((pid, start), at);
             }
             history
         }
@@ -5623,6 +5624,7 @@ mod tests {
             assert_eq!(service.observed.age_secs, 432_000);
             assert_eq!(service.observed.terminal, TerminalEvidence::Absent);
             assert_eq!(service.observed.parent, ParentSignal::Changed);
+            assert!(service.observed.detached_scans > 0);
             assert_eq!(service.inferred.role, ServiceRole::PythonHttpServer);
             assert_eq!(service.inferred.port_hint, Some(3099));
             assert!(found.explanation.contains("listening on loopback:3099"));
@@ -5640,6 +5642,56 @@ mod tests {
                     found.explanation
                 );
             }
+        }
+
+        #[test]
+        fn exited_previous_parent_reports_lost_at_high() {
+            let fixture = {
+                let mut fixture = fixture_at(42, START, NOW_MS);
+                fixture.provenance.remove(&(10, START));
+                fixture
+                    .provenance
+                    .get_mut(&fixture.identity)
+                    .unwrap()
+                    .parent = ParentContext::Resolved {
+                    pid: 1,
+                    start_time_secs: START,
+                };
+                fixture
+            };
+
+            let found = fixture.report();
+            assert_eq!(found.confidence, Confidence::High);
+            assert_eq!(
+                found.evidence.service.as_ref().unwrap().observed.parent,
+                ParentSignal::Lost
+            );
+        }
+
+        #[test]
+        fn unresolved_previous_parent_reports_unknown_at_medium() {
+            let mut history = ProcessHistory::new();
+            for (index, at) in stamps(NOW_MS).iter().enumerate() {
+                let parent = if index >= 3 { 1 } else { 10 };
+                history.record_scan(
+                    *at,
+                    &[
+                        snapshot(42, START, Some(parent)),
+                        snapshot(10, 0, None),
+                        snapshot(1, START, None),
+                    ],
+                );
+                history.mark_detached((42, START), *at);
+            }
+            let mut fixture = fixture_at(42, START, NOW_MS);
+            fixture.history = history;
+
+            let found = fixture.report();
+            assert_eq!(found.confidence, Confidence::Medium);
+            assert_eq!(
+                found.evidence.service.as_ref().unwrap().observed.parent,
+                ParentSignal::Unknown
+            );
         }
 
         #[test]
