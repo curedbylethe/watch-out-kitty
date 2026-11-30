@@ -573,16 +573,14 @@ mod tests {
 
         assert!(!history.get(identity).unwrap().executable().unwrap().missing);
 
-        let missing_path = tree.path("workerd/9.9.9/gone");
+        fs::remove_file(&path).unwrap();
         history.record_scan(200, &[process(7, 10, "worker", 0.0, 20)]);
-        history.observe_executables(
-            200,
-            &observed(identity, ResolveCache::new().observe(&missing_path)),
-        );
+        history.observe_executables(200, &observed(identity, ResolveCache::new().observe(&path)));
 
         let executable = history.get(identity).unwrap().executable().unwrap();
         assert!(executable.missing);
         assert_eq!(executable.first_observed_ms, 100);
+        assert_eq!(executable.changed_at_ms, None);
     }
 
     #[test]
