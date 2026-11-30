@@ -35,6 +35,7 @@ pub struct ProcessScan {
 pub trait Sampler {
     fn refresh_aggregate(&mut self) -> AggregateSnapshot;
     fn refresh_processes(&mut self) -> ProcessScan;
+    fn refresh_listeners(&mut self);
 }
 
 pub struct LiveSampler {
@@ -66,6 +67,10 @@ impl LiveSampler {
 impl Sampler for LiveSampler {
     fn refresh_aggregate(&mut self) -> AggregateSnapshot {
         self.collector.refresh_aggregate()
+    }
+
+    fn refresh_listeners(&mut self) {
+        self.collector.refresh_listeners();
     }
 
     fn refresh_processes(&mut self) -> ProcessScan {
