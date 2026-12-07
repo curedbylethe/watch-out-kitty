@@ -124,5 +124,5 @@ fi
 printf 'Installed %s\n' "$dir/wok"
 printf 'Installed %s\n' "$dir/wok-daemon"
 printf '%s\n' "$path_note"
-printf 'Next: install the Kitty integration files from kitty/; see the "Install" section of README.md.\n'
+printf 'Next: start wok-daemon. Optional: link the Kitty tab bar from kitty/, or use a status-bar recipe; see "Install" and "Other terminals" in README.md.\n'
 printf 'Only the two binaries were installed: no runtime or package manager, and no Rust toolchain.\n'

@@ -1,6 +1,6 @@
 # Watch Out Kitty
 
-Watch Out Kitty puts live CPU and memory numbers in the Kitty tab bar on macOS. A foreground daemon samples the system and answers the tab bar and a small command-line client. It also lists processes that hold a lot of memory while idle, and it signals nothing unless you confirm a `close`.
+Watch Out Kitty puts live CPU and memory numbers in the Kitty tab bar on macOS, or in the status bar of tmux, Zellij or WezTerm (see [Other terminals](#other-terminals)). A foreground daemon samples the system and answers the tab bar and a small command-line client. It also lists processes that hold a lot of memory while idle, and it signals nothing unless you confirm a `close`.
 
 ## Install
 
@@ -10,7 +10,7 @@ curl -fsSL https://raw.githubusercontent.com/curedbylethe/watch-out-kitty/main/i
 
 It installs `wok` and `wok-daemon` into `~/.local/bin`, adds that directory to your shell profile, and installs no Python package and no Rust toolchain. It handles macOS on Apple silicon and Intel, and Linux on x86_64 and aarch64; any other machine stops with a clear error. The profile line is added once: a re-run replaces the two binaries and adds nothing more.
 
-You need macOS (tested with Kitty 0.49.2) or Linux with glibc, and Kitty. Nothing needs installing for Python: Kitty runs the adapter with its own interpreter. `--dir <directory>` installs somewhere else; the default is `~/.local/bin`. This document uses `wok` for commands and `wok-daemon` for the sampler.
+You need macOS or Linux with glibc. Kitty is optional: steps 2 and 3 set up its tab bar (tested with Kitty 0.49.2). Without Kitty, do step 1, start `wok-daemon`, and follow [Other terminals](#other-terminals). Nothing needs installing for Python: Kitty runs the adapter with its own interpreter. `--dir <directory>` installs somewhere else; the default is `~/.local/bin`. This document uses `wok` for commands and `wok-daemon` for the sampler.
 
 1. Open a new terminal so `wok` is on your PATH. The installer edits `.zshrc` for zsh, and `.bash_profile` on macOS or `.bashrc` on Linux for bash; for any other shell, add the line it prints.
 2. Link the adapter as `tab_bar.py` into the directory that holds the `kitty.conf` Kitty loads. The `ln -s` line below needs a repository checkout, as [Build from source](#build-from-source) shows; the checkout serves the adapter only, and nothing is built from it. Kitty uses `$KITTY_CONFIG_DIRECTORY` when set; otherwise the first existing file of `$XDG_CONFIG_HOME/kitty/kitty.conf`, `~/.config/kitty/kitty.conf`, `~/Library/Preferences/kitty/kitty.conf` and `$XDG_CONFIG_DIRS/kitty/kitty.conf`. The command below assumes `~/.config/kitty`; if your loaded `kitty.conf` is elsewhere, use that directory. Kitty's `edit_config_file` action (⌘, on macOS) shows the path.
