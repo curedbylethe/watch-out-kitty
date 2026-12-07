@@ -7,8 +7,6 @@ mod output;
 
 #[cfg(unix)]
 fn main() {
-    use std::time::SystemTime;
-
     let command = match args::parse(std::env::args_os().skip(1)) {
         Ok(command) => command,
         Err(message) => {
@@ -36,6 +34,10 @@ fn main() {
         }
         args::Command::StatusHelp => {
             println!("{}", args::STATUS_USAGE);
+            return;
+        }
+        args::Command::StatusLine => {
+            println!("{}", status_line());
             return;
         }
         args::Command::UpdateDismissHelp => {
@@ -105,11 +107,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let now_ms = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u64::MAX as u128) as u64;
+    let now_ms = now_ms();
     let rendered = match command {
         args::Command::Status => output::render_status(&response, now_ms),
         args::Command::UpdateDismiss => dismiss_update(&response),
@@ -141,6 +139,7 @@ fn main() {
         args::Command::Version => return,
         args::Command::VersionHelp => return,
         args::Command::StatusHelp => return,
+        args::Command::StatusLine => return,
         args::Command::TopHelp => return,
         args::Command::SuggestionsHelp => return,
         args::Command::ExplainHelp => return,
@@ -157,6 +156,33 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+#[cfg(unix)]
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+/// The tab bar indicator as one line for other status bars. Every failure
+/// renders `wok offline`, so a status bar always has a line to show.
+#[cfg(unix)]
+fn status_line() -> String {
+    use syswatch_core::protocol::{RequestCommand, Response};
+    // Status bars poll about once a second; this is the Kitty adapter's deadline.
+    const LINE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+    let Ok(path) = syswatch_core::ipc::socket_path() else {
+        return output::render_line(None, None, now_ms());
+    };
+    let status = client::request(&path, RequestCommand::Status, None, LINE_TIMEOUT).ok();
+    let suggestions = matches!(status, Some(Response::Status { .. }))
+        .then(|| client::request(&path, RequestCommand::Suggestions, None, LINE_TIMEOUT).ok())
+        .flatten();
+    output::render_line(status.as_ref(), suggestions.as_ref(), now_ms())
 }
 
 /// Interactive close: preview, one line of confirmation, then one request.

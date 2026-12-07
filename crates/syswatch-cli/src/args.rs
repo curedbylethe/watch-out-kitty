@@ -28,11 +28,12 @@ Exit codes:
   1  Runtime failure, such as a missing daemon
   2  Usage error";
 
-pub const STATUS_USAGE: &str = "Usage: wok status
+pub const STATUS_USAGE: &str = "Usage: wok status [--line]
 
 Show CPU, memory and process freshness from the running daemon.
 
 Options:
+  --line      Print the tab bar indicator line; `wok offline` exits 0
   -h, --help  Show this help";
 
 pub const VERSION_USAGE: &str = "Usage: wok version
@@ -123,6 +124,7 @@ Options:
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Status,
+    StatusLine,
     StatusHelp,
     Top {
         sort: ProcessSort,
@@ -178,13 +180,12 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Comma
         "help" | "-h" | "--help" => parse_help(&command, args),
         "status" => match args.next() {
             None => Ok(Command::Status),
-            Some(argument)
-                if matches!(argument.to_string_lossy().as_ref(), "-h" | "--help")
-                    && args.next().is_none() =>
-            {
-                Ok(Command::StatusHelp)
-            }
-            Some(_) => Err(usage_error("status accepts no arguments")),
+            Some(argument) if args.next().is_none() => match argument.to_string_lossy().as_ref() {
+                "-h" | "--help" => Ok(Command::StatusHelp),
+                "--line" => Ok(Command::StatusLine),
+                _ => Err(usage_error("status accepts only --line")),
+            },
+            Some(_) => Err(usage_error("status accepts only --line")),
         },
         "version" => match args.next() {
             None => Ok(Command::Version),
@@ -663,6 +664,7 @@ mod tests {
     #[test]
     fn status_is_accepted() {
         assert_eq!(parse(args(&["status"])), Ok(Command::Status));
+        assert_eq!(parse(args(&["status", "--line"])), Ok(Command::StatusLine));
     }
 
     #[test]
@@ -684,11 +686,15 @@ mod tests {
 
     #[test]
     fn status_rejects_extra_arguments() {
-        for values in [&["status", "extra"][..], &["status", "--help", "extra"]] {
+        for values in [
+            &["status", "extra"][..],
+            &["status", "--help", "extra"],
+            &["status", "--line", "--line"],
+        ] {
             assert!(
                 parse(args(values))
                     .unwrap_err()
-                    .contains("status accepts no arguments"),
+                    .contains("status accepts only --line"),
                 "{values:?}"
             );
         }

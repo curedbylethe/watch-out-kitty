@@ -1,11 +1,22 @@
 import ast
 import dataclasses
+import json
 import pathlib
 import types
 import unittest
 
 from wok_cache import CacheView, ChannelView, TelemetryCache
-from wok_client import ClientResult, Evidence, Finding, Memory, Status, Suggestions, Update, read_suggestions
+from wok_client import (
+    ClientResult,
+    Evidence,
+    Finding,
+    Memory,
+    Status,
+    Suggestions,
+    Update,
+    decode_reply,
+    read_suggestions,
+)
 from wok_indicator import MAX_INDICATOR_TEXT, fit, render
 from test_responses import finding as wire_finding
 from test_responses import run, suggestions_body
@@ -210,6 +221,30 @@ class WireBadgeTest(unittest.TestCase):
     def test_decoded_stale_reply_keeps_its_count(self):
         cache = self.cache_with(suggestions_body(findings=[wire_finding()]), max_age_ms=500)
         self.assertEqual(render(cache.view()), "CPU 18%  RAM 42%  !~1")
+
+
+class SharedCasesTest(unittest.TestCase):
+    """`wok status --line` renders the same file; both must agree with it."""
+
+    def test_wire_replies_render_the_shared_lines(self):
+        cases = json.loads(pathlib.Path(__file__).with_name("indicator_cases.json").read_text())
+        self.assertTrue(cases)
+
+        def decoded(command, reply, now_ms, max_age_ms):
+            if reply is None:
+                return channel("daemon_unavailable")
+            result = decode_reply(command, json.dumps(reply), now_ms, max_age_ms)
+            return channel(result.state, result.value)
+
+        for case in cases:
+            with self.subTest(case["name"]):
+                now = case["now_ms"]
+                shown = CacheView(
+                    status=decoded("status", case["status"], now, 3000),
+                    suggestions=decoded("suggestions", case["suggestions"], now, 15000),
+                    revision=0,
+                )
+                self.assertEqual(render(shown), case["line"])
 
 
 class FitTest(unittest.TestCase):
