@@ -11,6 +11,72 @@ use syswatch_core::{
     session::TerminalEvidence,
 };
 
+/// Data older than three polling intervals is stale, as in the Kitty cache.
+const LINE_STATUS_STALE_MS: u64 = 3_000;
+const LINE_SUGGESTIONS_STALE_MS: u64 = 15_000;
+
+/// Renders the Kitty tab bar indicator (`kitty/wok_indicator.py`) as one line.
+/// `None` is a failed request. `kitty/indicator_cases.json` keeps both renderers equal.
+pub fn render_line(
+    status: Option<&Response>,
+    suggestions: Option<&Response>,
+    now_ms: u64,
+) -> String {
+    let badge = match suggestions {
+        Some(Response::Suggestions {
+            evaluated_at_ms,
+            findings,
+            ..
+        }) => {
+            let count = findings.len();
+            if now_ms.saturating_sub(*evaluated_at_ms) > LINE_SUGGESTIONS_STALE_MS {
+                format!("!~{count}")
+            } else if count > 0 {
+                format!("!{count}")
+            } else {
+                String::new()
+            }
+        }
+        _ => "!?".to_owned(),
+    };
+    let (mut text, update) = match status {
+        Some(Response::Status {
+            aggregate, update, ..
+        }) => {
+            let stale = now_ms.saturating_sub(aggregate.timestamp_ms) > LINE_STATUS_STALE_MS;
+            let percent = |value: f64| {
+                let prefix = if stale { "~" } else { "" };
+                format!(
+                    "{prefix}{}%",
+                    (value.clamp(0.0, 100.0) + 0.5).floor() as u32
+                )
+            };
+            let cpu = match aggregate.cpu_updated_at_ms {
+                Some(_) => percent(aggregate.cpu_usage_percent.into()),
+                None => "--".to_owned(),
+            };
+            let memory = &aggregate.memory;
+            let ram = match memory.total_bytes {
+                0 => "--".to_owned(),
+                total => percent(memory.used_bytes as f64 / total as f64 * 100.0),
+            };
+            (format!("CPU {cpu}  RAM {ram}"), update.is_some())
+        }
+        Some(Response::Error {
+            code: ErrorCode::Unavailable,
+            ..
+        }) => ("CPU --  RAM --".to_owned(), false),
+        _ => return "wok offline".to_owned(),
+    };
+    if !badge.is_empty() {
+        text = format!("{text}  {badge}");
+    }
+    if update {
+        text.push_str(" ^");
+    }
+    text
+}
+
 pub fn render_status(response: &Response, now_ms: u64) -> Result<String, String> {
     let Response::Status {
         aggregate,
@@ -2121,5 +2187,32 @@ mod tests {
             render_close_preview(&error).unwrap_err(),
             "daemon error (not_found): finding 42-1-cpu is not among the current advisory findings"
         );
+    }
+
+    #[test]
+    fn line_matches_the_shared_indicator_cases() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../../kitty/indicator_cases.json"))
+                .expect("fixture is JSON");
+        assert!(!cases.is_empty());
+        let reply = |value: &serde_json::Value| {
+            (!value.is_null()).then(|| {
+                serde_json::from_value::<Response>(value.clone()).expect("fixture reply decodes")
+            })
+        };
+        for case in &cases {
+            let status = reply(&case["status"]);
+            let suggestions = reply(&case["suggestions"]);
+            assert_eq!(
+                super::render_line(
+                    status.as_ref(),
+                    suggestions.as_ref(),
+                    case["now_ms"].as_u64().expect("now_ms")
+                ),
+                case["line"].as_str().expect("line"),
+                "{}",
+                case["name"]
+            );
+        }
     }
 }

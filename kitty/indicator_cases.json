@@ -1,0 +1,462 @@
+[
+  {
+    "name": "fresh, no findings",
+    "now_ms": 1700000000000,
+    "status": {
+      "kind": "status",
+      "version": 6,
+      "aggregate": {
+        "timestamp_ms": 1700000000000,
+        "cpu_usage_percent": 42.5,
+        "cpu_updated_at_ms": 1700000000000,
+        "memory": {
+          "total_bytes": 17179869184,
+          "used_bytes": 8589934592
+        }
+      },
+      "process_count": 2,
+      "processes_updated_at_ms": 1700000000000,
+      "build_version": "0.1.0"
+    },
+    "suggestions": {
+      "kind": "suggestions",
+      "version": 6,
+      "evaluated_at_ms": 1700000000000,
+      "processes_updated_at_ms": 1700000000000,
+      "findings": []
+    },
+    "line": "CPU 43%  RAM 50%"
+  },
+  {
+    "name": "findings and update notice",
+    "now_ms": 1700000000000,
+    "status": {
+      "kind": "status",
+      "version": 6,
+      "aggregate": {
+        "timestamp_ms": 1700000000000,
+        "cpu_usage_percent": 42.5,
+        "cpu_updated_at_ms": 1700000000000,
+        "memory": {
+          "total_bytes": 17179869184,
+          "used_bytes": 8589934592
+        }
+      },
+      "process_count": 2,
+      "processes_updated_at_ms": 1700000000000,
+      "build_version": "0.1.0",
+      "update": {
+        "latest_version": "0.2.0",
+        "url": "https://example.invalid/releases/v0.2.0"
+      }
+    },
+    "suggestions": {
+      "kind": "suggestions",
+      "version": 6,
+      "evaluated_at_ms": 1700000000000,
+      "processes_updated_at_ms": 1700000000000,
+      "findings": [
+        {
+          "id": {
+            "pid": 40,
+            "start_time_secs": 5,
+            "kind": "memory"
+          },
+          "confidence": "medium",
+          "observed_at_ms": 1700000000000,
+          "explanation": "Observed idle memory use",
+          "evidence": {
+            "sample_count": 2,
+            "span_ms": 4,
+            "cpu": {
+              "max_percent": 1.0,
+              "mean_percent": 0.5,
+              "valid_samples": 2
+            },
+            "memory": {
+              "latest_bytes": 100,
+              "max_bytes": 200
+            }
+          }
+        },
+        {
+          "id": {
+            "pid": 41,
+            "start_time_secs": 5,
+            "kind": "memory"
+          },
+          "confidence": "medium",
+          "observed_at_ms": 1700000000000,
+          "explanation": "Observed idle memory use",
+          "evidence": {
+            "sample_count": 2,
+            "span_ms": 4,
+            "cpu": {
+              "max_percent": 1.0,
+              "mean_percent": 0.5,
+              "valid_samples": 2
+            },
+            "memory": {
+              "latest_bytes": 100,
+              "max_bytes": 200
+            }
+          }
+        }
+      ]
+    },
+    "line": "CPU 43%  RAM 50%  !2 ^"
+  },
+  {
+    "name": "update notice without findings",
+    "now_ms": 1700000000000,
+    "status": {
+      "kind": "status",
+      "version": 6,
+      "aggregate": {
+        "timestamp_ms": 1700000000000,
+        "cpu_usage_percent": 42.5,
+        "cpu_updated_at_ms": 1700000000000,
+        "memory": {
+          "total_bytes": 17179869184,
+          "used_bytes": 8589934592
+        }
+      },
+      "process_count": 2,
+      "processes_updated_at_ms": 1700000000000,
+      "build_version": "0.1.0",
+      "update": {
+        "latest_version": "0.2.0",
+        "url": "https://example.invalid/releases/v0.2.0"
+      }
+    },
+    "suggestions": {
+      "kind": "suggestions",
+      "version": 6,
+      "evaluated_at_ms": 1700000000000,
+      "processes_updated_at_ms": 1700000000000,
+      "findings": []
+    },
+    "line": "CPU 43%  RAM 50% ^"
+  },
+  {
+    "name": "ages at the stale bounds stay fresh",
+    "now_ms": 1700000015000,
+    "status": {
+      "kind": "status",
+      "version": 6,
+      "aggregate": {
+        "timestamp_ms": 1700000012000,
+        "cpu_usage_percent": 42.5,
+        "cpu_updated_at_ms": 1700000000000,
+        "memory": {
+          "total_bytes": 17179869184,
+          "used_bytes": 8589934592
+        }
+      },
+      "process_count": 2,
+      "processes_updated_at_ms": 1700000012000,
+      "build_version": "0.1.0"
+    },
+    "suggestions": {
+      "kind": "suggestions",
+      "version": 6,
+      "evaluated_at_ms": 1700000000000,
+      "processes_updated_at_ms": 1700000000000,
+      "findings": [
+        {
+          "id": {
+            "pid": 40,
+            "start_time_secs": 5,
+            "kind": "memory"
+          },
+          "confidence": "medium",
+          "observed_at_ms": 1700000000000,
+          "explanation": "Observed idle memory use",
+          "evidence": {
+            "sample_count": 2,
+            "span_ms": 4,
+            "cpu": {
+              "max_percent": 1.0,
+              "mean_percent": 0.5,
+              "valid_samples": 2
+            },
+            "memory": {
+              "latest_bytes": 100,
+              "max_bytes": 200
+            }
+          }
+        }
+      ]
+    },
+    "line": "CPU 43%  RAM 50%  !1"
+  },
+  {
+    "name": "ages past the stale bounds",
+    "now_ms": 1700000015001,
+    "status": {
+      "kind": "status",
+      "version": 6,
+      "aggregate": {
+        "timestamp_ms": 1700000011999,
+        "cpu_usage_percent": 42.5,
+        "cpu_updated_at_ms": 1700000000000,
+        "memory": {
+          "total_bytes": 17179869184,
+          "used_bytes": 8589934592
+        }
+      },
+      "process_count": 2,
+      "processes_updated_at_ms": 1700000011999,
+      "build_version": "0.1.0"
+    },
+    "suggestions": {
+      "kind": "suggestions",
+      "version": 6,
+      "evaluated_at_ms": 1700000000000,
+      "processes_updated_at_ms": 1700000000000,
+      "findings": [
+        {
+          "id": {
+            "pid": 40,
+            "start_time_secs": 5,
+            "kind": "memory"
+          },
+          "confidence": "medium",
+          "observed_at_ms": 1700000000000,
+          "explanation": "Observed idle memory use",
+          "evidence": {
+            "sample_count": 2,
+            "span_ms": 4,
+            "cpu": {
+              "max_percent": 1.0,
+              "mean_percent": 0.5,
+              "valid_samples": 2
+            },
+            "memory": {
+              "latest_bytes": 100,
+              "max_bytes": 200
+            }
+          }
+        }
+      ]
+    },
+    "line": "CPU ~43%  RAM ~50%  !~1"
+  },
+  {
+    "name": "stale empty findings show the count",
+    "now_ms": 1700000015001,
+    "status": {
+      "kind": "status",
+      "version": 6,
+      "aggregate": {
+        "timestamp_ms": 1700000015001,
+        "cpu_usage_percent": 42.5,
+        "cpu_updated_at_ms": 1700000000000,
+        "memory": {
+          "total_bytes": 17179869184,
+          "used_bytes": 8589934592
+        }
+      },
+      "process_count": 2,
+      "processes_updated_at_ms": 1700000015001,
+      "build_version": "0.1.0"
+    },
+    "suggestions": {
+      "kind": "suggestions",
+      "version": 6,
+      "evaluated_at_ms": 1700000000000,
+      "processes_updated_at_ms": 1700000000000,
+      "findings": []
+    },
+    "line": "CPU 43%  RAM 50%  !~0"
+  },
+  {
+    "name": "values clamp to 0..100",
+    "now_ms": 1700000000000,
+    "status": {
+      "kind": "status",
+      "version": 6,
+      "aggregate": {
+        "timestamp_ms": 1700000000000,
+        "cpu_usage_percent": 250.0,
+        "cpu_updated_at_ms": 1700000000000,
+        "memory": {
+          "total_bytes": 100,
+          "used_bytes": 150
+        }
+      },
+      "process_count": 2,
+      "processes_updated_at_ms": 1700000000000,
+      "build_version": "0.1.0"
+    },
+    "suggestions": {
+      "kind": "suggestions",
+      "version": 6,
+      "evaluated_at_ms": 1700000000000,
+      "processes_updated_at_ms": 1700000000000,
+      "findings": []
+    },
+    "line": "CPU 100%  RAM 100%"
+  },
+  {
+    "name": "half rounds up",
+    "now_ms": 1700000000000,
+    "status": {
+      "kind": "status",
+      "version": 6,
+      "aggregate": {
+        "timestamp_ms": 1700000000000,
+        "cpu_usage_percent": 0.5,
+        "cpu_updated_at_ms": 1700000000000,
+        "memory": {
+          "total_bytes": 1000,
+          "used_bytes": 4
+        }
+      },
+      "process_count": 2,
+      "processes_updated_at_ms": 1700000000000,
+      "build_version": "0.1.0"
+    },
+    "suggestions": {
+      "kind": "suggestions",
+      "version": 6,
+      "evaluated_at_ms": 1700000000000,
+      "processes_updated_at_ms": 1700000000000,
+      "findings": []
+    },
+    "line": "CPU 1%  RAM 0%"
+  },
+  {
+    "name": "cpu warming up and no total memory",
+    "now_ms": 1700000000000,
+    "status": {
+      "kind": "status",
+      "version": 6,
+      "aggregate": {
+        "timestamp_ms": 1700000000000,
+        "cpu_usage_percent": 42.5,
+        "cpu_updated_at_ms": null,
+        "memory": {
+          "total_bytes": 0,
+          "used_bytes": 0
+        }
+      },
+      "process_count": 2,
+      "processes_updated_at_ms": 1700000000000,
+      "build_version": "0.1.0"
+    },
+    "suggestions": {
+      "kind": "suggestions",
+      "version": 6,
+      "evaluated_at_ms": 1700000000000,
+      "processes_updated_at_ms": 1700000000000,
+      "findings": []
+    },
+    "line": "CPU --  RAM --"
+  },
+  {
+    "name": "suggestions still warming up",
+    "now_ms": 1700000000000,
+    "status": {
+      "kind": "status",
+      "version": 6,
+      "aggregate": {
+        "timestamp_ms": 1700000000000,
+        "cpu_usage_percent": 42.5,
+        "cpu_updated_at_ms": 1700000000000,
+        "memory": {
+          "total_bytes": 17179869184,
+          "used_bytes": 8589934592
+        }
+      },
+      "process_count": 2,
+      "processes_updated_at_ms": 1700000000000,
+      "build_version": "0.1.0"
+    },
+    "suggestions": {
+      "kind": "error",
+      "version": 6,
+      "code": "unavailable",
+      "message": "x"
+    },
+    "line": "CPU 43%  RAM 50%  !?"
+  },
+  {
+    "name": "suggestions request failed",
+    "now_ms": 1700000000000,
+    "status": {
+      "kind": "status",
+      "version": 6,
+      "aggregate": {
+        "timestamp_ms": 1700000000000,
+        "cpu_usage_percent": 42.5,
+        "cpu_updated_at_ms": 1700000000000,
+        "memory": {
+          "total_bytes": 17179869184,
+          "used_bytes": 8589934592
+        }
+      },
+      "process_count": 2,
+      "processes_updated_at_ms": 1700000000000,
+      "build_version": "0.1.0"
+    },
+    "suggestions": null,
+    "line": "CPU 43%  RAM 50%  !?"
+  },
+  {
+    "name": "status warming up",
+    "now_ms": 1700000000000,
+    "status": {
+      "kind": "error",
+      "version": 6,
+      "code": "unavailable",
+      "message": "x"
+    },
+    "suggestions": null,
+    "line": "CPU --  RAM --  !?"
+  },
+  {
+    "name": "daemon unreachable",
+    "now_ms": 1700000000000,
+    "status": null,
+    "suggestions": null,
+    "line": "wok offline"
+  },
+  {
+    "name": "status error reply",
+    "now_ms": 1700000000000,
+    "status": {
+      "kind": "error",
+      "version": 6,
+      "code": "malformed_request",
+      "message": "x"
+    },
+    "suggestions": null,
+    "line": "wok offline"
+  },
+  {
+    "name": "status version mismatch",
+    "now_ms": 1700000000000,
+    "status": {
+      "kind": "error",
+      "version": 6,
+      "code": "unsupported_version",
+      "message": "x"
+    },
+    "suggestions": null,
+    "line": "wok offline"
+  },
+  {
+    "name": "status reply of the wrong kind",
+    "now_ms": 1700000000000,
+    "status": {
+      "kind": "suggestions",
+      "version": 6,
+      "evaluated_at_ms": 1700000000000,
+      "processes_updated_at_ms": 1700000000000,
+      "findings": []
+    },
+    "suggestions": null,
+    "line": "wok offline"
+  }
+]

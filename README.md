@@ -74,7 +74,7 @@ wok-daemon
 It runs in the foreground. Ctrl-C or SIGTERM stops it cleanly and prints `wok-daemon: stopped`.
 
 ```sh
-wok status
+wok status [--line]
 wok top --sort memory --limit 10
 wok suggestions
 wok explain <pid> [--start <secs>]
@@ -85,7 +85,7 @@ wok update dismiss
 wok --version
 ```
 
-- `status` prints the latest CPU, memory, process count and sample ages.
+- `status` prints the latest CPU, memory, process count and sample ages. `--line` prints the tab bar text instead, as one line, for another terminal's status bar. It uses a 250 ms timeout per request and prints `wok offline` with exit status 0 when the daemon cannot answer.
 - `top` prints cached processes ranked by memory (the default) or CPU. `--sort memory|cpu` picks the key and `--limit N` sets a positive row limit, 10 by default.
 - `suggestions` prints the daemon's cached advisory findings: a reference, confidence, process name and explanation, then the ages of the evaluation and the process data. Before there is enough history it prints `still collecting evidence: …`; with nothing to report it prints `(no current suggestions)`.
 - `explain <pid> [--start <secs>]` prints why one observed PID did or did not become a finding. It reads the cached tick and gives evidence, not permission for a process action. Use `--start` when a PID has been reused.
