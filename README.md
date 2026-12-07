@@ -166,6 +166,51 @@ The daemon revalidates the process at delivery and requests at most one SIGTERM.
 
 A requested signal is not a confirmed exit: the kernel delivers it to whichever process holds the PID at that moment. Run `wok inspect <reference>` to check again.
 
+## Other terminals
+
+`wok status --line` prints the tab bar text on one line, for example `CPU 18%  RAM 42%  !2`. Any status bar that runs a command on an interval can show it. The daemon must be running, as for Kitty. The status bar must find `wok` on the PATH it inherits. A program started from the Dock or Finder often has a shorter PATH than your shell; if so, give the absolute path, for example `$HOME/.local/bin/wok`.
+
+Ghostty, Alacritty and Terminal.app have no status bar to configure. Run tmux or Zellij inside them and use the recipe for that program.
+
+### tmux
+
+Add to `~/.tmux.conf`:
+
+```conf
+set -g status-right '#(wok status --line)'
+set -g status-interval 1
+```
+
+tmux never waits for the command: it shows the previous result and runs the command again in the background. The default `status-interval` is 15 seconds, so set it to 1 to follow the daemon's one-second sampling. The widest line is 28 characters, inside the default `status-right-length` of 40; raise that if you add more to `status-right`. Run `tmux source-file ~/.tmux.conf` to apply.
+
+### Zellij
+
+Zellij needs the [zjstatus](https://github.com/dj95/zjstatus) plugin. In the plugin block of your layout:
+
+```kdl
+format_right "{command_wok}"
+
+command_wok_command    "/Users/you/.local/bin/wok status --line"
+command_wok_format     "{stdout}"
+command_wok_interval   "1"
+command_wok_rendermode "static"
+```
+
+zjstatus runs the command without a shell, so `~` and `$HOME` are not expanded: write the absolute path.
+
+### WezTerm
+
+Add to `wezterm.lua`:
+
+```lua
+wezterm.on('update-status', function(window, pane)
+  local ok, line = wezterm.run_child_process { wezterm.home_dir .. '/.local/bin/wok', 'status', '--line' }
+  window:set_right_status(ok and (line:gsub('%s+$', '')) or '')
+end)
+```
+
+WezTerm fires `update-status` once a second by default (`status_update_interval`). Use `run_child_process`, never `os.execute` or `io.popen`, which block WezTerm's window. Each request times out after 250 ms, so a stuck daemon cannot hold the status bar.
+
 ## Upgrade
 
 Releases are tags of the form `vMAJOR.MINOR.PATCH`, for example `v0.2.0`, and each release carries one archive per target. Run the installer again:
